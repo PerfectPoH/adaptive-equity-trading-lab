@@ -29,3 +29,5 @@ Desktop.ini
 # Backup e file di lavoro locali
 *.bak_pre_redesign
 streamlit*.log
+
+venv/
