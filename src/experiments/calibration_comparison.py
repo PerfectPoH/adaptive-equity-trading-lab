@@ -46,7 +46,8 @@ def run_calibration_comparison() -> dict[str, Any]:
         "calibrated_signal_threshold": calibrated_signal,
         "comparison": _compare(raw, calibrated_default, calibrated_signal),
     }
-    OUTPUT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    payload = json.loads(json.dumps(report), parse_constant=lambda _: None)
+    OUTPUT_JSON.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
     pd.DataFrame([_flat_row(run) for run in variants]).to_csv(OUTPUT_CSV, index=False)
     return report
 

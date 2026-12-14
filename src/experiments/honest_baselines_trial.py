@@ -1,38 +1,33 @@
-"""TRIAL-STUDIO-OOS-008: baseline oneste + permutation test del routing.
+"""Out-of-sample comparison for the Studio (protocol revision 2).
 
-Risposta operativa all'audit esterno del 2026-06-11 (B1: cost-tier artifact;
-B2: duplicati nel pool). Tre baseline oneste e il test che l'audit indica
-come l'unico capace di dimostrare skill di regime:
-
-  - static_cost_matched : equal-weight SOLO componenti <=100bps (dedup)
-  - unconditional_top5  : top-5 Sharpe in-sample SENZA routing, fisso in OOS
-  - permutation test    : 200 shift circolari delle label di regime ->
-                          p-value empirico del delta dynamic vs unconditional
-
-Gates: S1 dynamic > static_cost_matched; S2 dynamic > unconditional_top5;
-S3 permutation p <= 0.05. Diagnostico: nessuna promozione.
+The archived June trial used a different calendar and sampling scheme. See
+docs/studio-audit.md for the differences. No strategy can be promoted here.
 """
 
 from __future__ import annotations
 
-import hashlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+import sys
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.experiments.regime_portfolio_studio import _basket_parts, regime_label_by_period
 from src.experiments.studio_oos_validation import (
     OosConfig,
     _components_from_matrix,
     _vol_normalized_matrix,
     preregistered_rule_baskets,
-    _replay,
 )
-from src.experiments.regime_portfolio_studio import regime_label_by_period
 from src.experiments.workbench_portfolio_engine import (
-    _aggregate_curve,
-    _component_return_series,
+    COMPOUNDING_MAX_ABS_RETURN,
+    _drawdown,
+    _shared_curves,
     build_component_return_matrix,
 )
 from src.validation.deflated_sharpe import sample_sharpe_ratio
@@ -46,37 +41,70 @@ class HonestBaselinesConfig:
     permutations: int = 200
     permutation_seed: int = 20260611
     alpha: float = 0.05
+    min_in_sample_periods: int = 60
+    min_oos_periods: int = 20
+    vol_normalize: bool = True
+
+    def __post_init__(self):
+        if self.top_k < 1 or self.permutations < 1 or not 0 < self.alpha < 1:
+            raise ValueError("Check top_k, permutations and alpha")
+        if self.min_in_sample_periods < 2 or self.min_oos_periods < 3:
+            raise ValueError("Need at least two training and three evaluation dates")
+        if self.cost_matched_max_bps < 0 or self.permutation_seed < 0:
+            raise ValueError("Cost limit and seed must be non-negative")
+        day = pd.Timestamp(self.cutoff)
+        if pd.isna(day) or day.tzinfo is not None or day != day.normalize():
+            raise ValueError("Cutoff must be a calendar date")
 
 
-def dedup_components(components: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Rimuove i componenti con stream di ritorni identico (audit B2)."""
-
-    seen: dict[str, str] = {}
-    kept: list[dict[str, Any]] = []
-    removed = 0
-    for component in components:
-        series = _component_return_series(component)
-        if series.empty:
-            continue
-        digest = hashlib.sha256(pd.util.hash_pandas_object(series.round(10)).values.tobytes()).hexdigest()
-        if digest in seen:
-            removed += 1
-            continue
-        seen[digest] = str(component.get("component_id"))
-        kept.append(component)
-    return kept, removed
+def _unique_columns(training: pd.DataFrame) -> list[str]:
+    """Duplicate tests include missingness and dates, never post-cutoff values."""
+    return training.round(10).T.drop_duplicates(keep="first").index.tolist()
 
 
-def _curve_total(returns: pd.Series) -> tuple[float, str]:
-    curve, mode = _aggregate_curve(returns)
-    return (float(curve.iloc[-1]) if len(curve) else 0.0), mode
+def dedup_components(
+    components: list[dict[str, Any]], *, cutoff: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return unique streams. Pass a boundary for in-sample comparisons."""
+    matrix = build_component_return_matrix(components)
+    if cutoff is not None:
+        matrix = matrix.loc[pd.to_datetime(matrix.index) < pd.Timestamp(cutoff)]
+    matrix = matrix.dropna(axis=1, how="all")
+    ids = set(_unique_columns(matrix))
+    kept = [c for c in components if str(c["component_id"]) in ids]
+    return kept, len(matrix.columns) - len(ids)
 
 
-def _weighted_oos_mean(matrix: pd.DataFrame, ids: list[str]) -> pd.Series:
-    cols = [c for c in ids if c in matrix.columns]
-    if not cols:
-        return pd.Series(0.0, index=matrix.index)
-    return matrix[cols].mean(axis=1, skipna=True).fillna(0.0)
+def _permutation_totals(
+    payoffs: pd.DataFrame, codes: np.ndarray, cfg: HonestBaselinesConfig, mode: str,
+) -> np.ndarray:
+    """Gather precomputed daily payoffs after distinct circular shifts."""
+    n = len(codes)
+    offsets = np.arange(1, n)
+    if len(offsets) > cfg.permutations:
+        rng = np.random.default_rng(cfg.permutation_seed)
+        offsets = rng.choice(offsets, size=cfg.permutations, replace=False)
+    grid = payoffs.to_numpy()
+    days = np.arange(n)
+    totals = []
+    # Bound temporary memory even when all offsets are requested.
+    for start in range(0, len(offsets), 128):
+        shifted = codes[(days + offsets[start:start + 128, None]) % n]
+        returns = grid[days, shifted]
+        if mode == "compounded":
+            totals.extend((1.0 + returns).prod(axis=1) - 1.0)
+        else:
+            totals.extend(returns.sum(axis=1))
+    return np.asarray(totals)
+
+
+def _membership_weights(baskets: dict[str, dict[str, Any]]) -> dict[str, float]:
+    """Average the frozen baskets, including their uninvested cash."""
+    weights: dict[str, float] = {}
+    for basket in baskets.values():
+        for key, weight in basket["weights"].items():
+            weights[key] = weights.get(key, 0.0) + weight / len(baskets)
+    return weights
 
 
 def run_honest_baselines_trial(
@@ -87,109 +115,129 @@ def run_honest_baselines_trial(
 ) -> dict[str, Any]:
     cfg = config or HonestBaselinesConfig()
     cutoff = pd.Timestamp(cfg.cutoff)
-
-    deduped, removed = dedup_components(components)
-    matrix = build_component_return_matrix(deduped)
-    dates = pd.to_datetime(matrix.index, errors="coerce")
-    oos_cfg = OosConfig(cutoff=cfg.cutoff, vol_normalize=True)
-    matrix, factors, excluded = _vol_normalized_matrix(matrix, dates, cutoff, oos_cfg)
-    pre = matrix[(dates.notna()) & (dates < cutoff)]
-    oos = matrix[(dates.notna()) & (dates >= cutoff)]
-
-    in_sample = _components_from_matrix(pre, deduped)
-    baskets = preregistered_rule_baskets(in_sample, pre, router_matrix, top_k=cfg.top_k)
-    regime_of = regime_label_by_period(oos.index, regime_map)
-    dynamic, _, _ = _replay(oos, baskets, regime_of)
-    dynamic_total, mode = _curve_total(dynamic)
-
-    # baseline 1: static legacy (tutti) - per riferimento
-    static_all = oos.mean(axis=1, skipna=True).fillna(0.0)
-    static_all_total, _ = _curve_total(static_all)
-    # baseline 2: static a parita' di costi (<=100bps)
-    cost_by_id = {str(c.get("component_id")): int(c.get("cost_bps", 0) or 0) for c in deduped}
-    low_cost_ids = [cid for cid in matrix.columns if cost_by_id.get(str(cid), 999) <= cfg.cost_matched_max_bps]
-    static_cost = _weighted_oos_mean(oos, low_cost_ids)
-    static_cost_total, _ = _curve_total(static_cost)
-    # baseline 3: top-5 unconditional Sharpe in-sample (niente routing)
-    sharpe_by_id = {
-        str(c): sample_sharpe_ratio(pre[c].dropna().to_numpy())
-        for c in pre.columns
-        if pre[c].notna().sum() >= 60
+    pool = {"submitted": len(components)}
+    report = {
+        "trial_id": "TRIAL-STUDIO-OOS-008-R2",
+        "config": asdict(cfg),
+        "pool": pool,
+        "promotion_allowed": False,
+        "provider_query_performed": False,
+        "results": {},
+        "curves": [],
+        "permutation": {"n": 0, "p_value": None, "totals": []},
+        "gates": {},
+        "verdict": "INSUFFICIENT_EVIDENCE",
     }
-    uncond_ids = [cid for cid, _ in sorted(sharpe_by_id.items(), key=lambda kv: kv[1], reverse=True)[: cfg.top_k]]
-    uncond = _weighted_oos_mean(oos, uncond_ids)
-    uncond_total, _ = _curve_total(uncond)
 
-    # permutation test: shift circolari della sequenza di regimi
-    rng = np.random.default_rng(cfg.permutation_seed)
-    period_keys = [str(p) for p in oos.index]
-    regime_sequence = [regime_of[k] for k in period_keys]
-    permuted_totals: list[float] = []
-    n = len(regime_sequence)
-    for _ in range(cfg.permutations):
-        offset = int(rng.integers(1, n - 1))
-        shifted = {k: regime_sequence[(i + offset) % n] for i, k in enumerate(period_keys)}
-        perm_dynamic, _, _ = _replay(oos, baskets, shifted)
-        total, _ = _curve_total(perm_dynamic)
-        permuted_totals.append(total)
-    permuted = np.asarray(permuted_totals)
-    # Convenzione (1+count)/(n+1): mai p=0 spuri con n permutazioni finite.
-    p_value = float((1 + int((permuted >= dynamic_total).sum())) / (len(permuted) + 1))
+    def blocked(status: str) -> dict[str, Any]:
+        return {**report, "status": status}
 
-    # Ipotesi MEMBERSHIP separata dal timing (suggerimento audit follow-up):
-    # blend statico dei basket per-regime (media dei pesi, MAI switching).
-    blend_weights: dict[str, float] = {}
-    for basket in baskets.values():
-        for cid, w in basket.get("weights", {}).items():
-            blend_weights[cid] = blend_weights.get(cid, 0.0) + w
-    total_w = sum(blend_weights.values())
-    membership_ids = list(blend_weights)
-    if total_w > 0 and membership_ids:
-        cols = [c for c in membership_ids if c in oos.columns]
-        weights_series = pd.Series({c: blend_weights[c] / total_w for c in cols})
-        aligned = oos[cols]
-        active = aligned.notna().astype(float).mul(weights_series, axis=1).sum(axis=1)
-        membership = aligned.mul(weights_series, axis=1).sum(axis=1, skipna=True).divide(
-            active.where(active > 0)
-        ).fillna(0.0)
+    matrix = build_component_return_matrix(components)
+    dates = pd.to_datetime(matrix.index)
+    train = matrix.loc[dates < cutoff]
+    if train.empty:
+        return blocked("INSUFFICIENT_TRAINING_DATA")
+    unique = _unique_columns(train)
+    pool["duplicates_removed"] = matrix.shape[1] - len(unique)
+    matrix = matrix[unique]
+    scales = {}
+    if cfg.vol_normalize:
+        oos_cfg = OosConfig(cutoff=cfg.cutoff, min_in_sample_periods=cfg.min_in_sample_periods)
+        matrix, scales, excluded = _vol_normalized_matrix(matrix, dates, cutoff, oos_cfg)
     else:
-        membership = pd.Series(0.0, index=oos.index)
-    membership_total, _ = _curve_total(membership)
-
+        invalid = (train[unique].count() < cfg.min_in_sample_periods) | ~(train[unique].std() > 0)
+        excluded = invalid[invalid].index.tolist()
+        matrix = matrix.drop(columns=excluded)
+    matrix = matrix.dropna(how="all")
+    pool.update(components_after_dedup=matrix.shape[1], vol_norm_excluded=len(excluded))
+    if matrix.empty:
+        return blocked("INSUFFICIENT_TRAINING_DATA")
+    dates = pd.to_datetime(matrix.index)
+    pre, oos = matrix.loc[dates < cutoff], matrix.loc[dates >= cutoff]
+    pool.update(in_sample_periods=len(pre), oos_periods=len(oos))
+    if len(oos) < cfg.min_oos_periods:
+        return blocked("INSUFFICIENT_OOS_PERIODS")
+    in_sample = _components_from_matrix(pre, components)
+    baskets = preregistered_rule_baskets(
+        in_sample, pre, router_matrix, top_k=cfg.top_k, min_periods=cfg.min_in_sample_periods,
+    )
+    regime_of = regime_label_by_period(oos.index, regime_map, prior_close=True)
+    labels = [regime_of[str(day)] for day in oos.index]
+    pool["unmapped_periods"] = sum(label not in baskets for label in labels)
+    if not baskets or pool["unmapped_periods"]:
+        return blocked("INCOMPLETE_REGIME_COVERAGE")
+    # Freeze all choices before any OOS observations enter the calculations.
+    ranked = sorted(pre, key=lambda key: sample_sharpe_ratio(pre[key].dropna()), reverse=True)
+    top = ranked[:cfg.top_k]
+    costs = {str(c["component_id"]): c.get("cost_bps") for c in components}
+    cheap = [
+        key for key in pre if costs[key] is not None
+        and 0 <= float(costs[key]) <= cfg.cost_matched_max_bps
+    ]
+    pool["low_cost_components"] = len(cheap)
+    membership_weights = _membership_weights(baskets)
+    if not membership_weights or not any(baskets[label]["weights"] for label in labels):
+        return blocked("NO_ROUTABLE_COMPONENTS")
+    if not oos[top].notna().any().any() or not oos[list(membership_weights)].notna().any().any():
+        return blocked("MISSING_OOS_OBSERVATIONS")
+    payoffs = pd.DataFrame({
+        label: _basket_parts(oos, basket["weights"]).sum(axis=1)
+        for label, basket in baskets.items()
+    })
+    codes = payoffs.columns.get_indexer(labels)
+    returns = pd.DataFrame({
+        "dynamic_regime_routed": payoffs.to_numpy()[np.arange(len(oos)), codes],
+        "static_all_legacy": oos.mean(axis=1),
+        "unconditional_top5": oos[top].mean(axis=1),
+        "membership_blend_static": _basket_parts(oos, membership_weights).sum(axis=1),
+    }, index=oos.index)
+    # A descriptive control isolates the basket budget. Its allocation
+    # follows the router but its constituents keep equal weights.
+    budgets = {label: sum(row["weights"].values()) for label, row in baskets.items()}
+    returns["equal_weight_same_budget"] = returns["static_all_legacy"] * np.array([budgets[r] for r in labels])
+    if cheap and oos[cheap].notna().any().any():
+        returns["static_cost_matched"] = oos[cheap].mean(axis=1)
+    # The null and every comparison share one unit, including extreme paths.
+    additive = bool((payoffs.abs() > COMPOUNDING_MAX_ABS_RETURN).any().any())
+    paths, mode = _shared_curves(returns, additive=additive)
+    totals = paths.iloc[-1].to_dict()
+    observed = totals["dynamic_regime_routed"]
+    permuted = _permutation_totals(payoffs, codes, cfg, mode)
+    ties = np.isclose(permuted, observed, rtol=1e-12, atol=1e-14)
+    exceedances = int(((permuted > observed) | ties).sum())
+    p_value = (1 + exceedances) / (len(permuted) + 1)
+    cost_total = totals.get("static_cost_matched")
     gates = {
-        "S1_beats_cost_matched_static": dynamic_total > static_cost_total,
-        "S2_beats_unconditional_top5": dynamic_total > uncond_total,
+        "S1_beats_cost_matched_static": cost_total is not None and observed > cost_total,
+        "S2_beats_unconditional_top5": observed > totals["unconditional_top5"],
         "S3_permutation_significant": p_value <= cfg.alpha,
     }
+    failed = "_".join(k.split("_")[0] for k, passed in gates.items() if not passed)
+    totals["routing_delta_vs_unconditional"] = observed - totals["unconditional_top5"]
+    totals["timing_delta_vs_membership"] = observed - totals["membership_blend_static"]
+    drawdowns = {k: float(_drawdown(paths[k], mode).min()) for k in paths}
+    curves = paths.assign(period=paths.index, regime=labels)
     return {
-        "trial_id": "TRIAL-STUDIO-OOS-008",
+        **report,
         "status": "HONEST_BASELINES_TRIAL_COMPLETE",
-        "pool": {
-            "components_after_dedup": int(matrix.shape[1]),
-            "duplicates_removed": removed,
-            "low_cost_components": len(low_cost_ids),
-            "vol_norm_excluded": len(excluded),
-        },
         "aggregation_mode": mode,
-        "results": {
-            "dynamic_regime_routed": round(dynamic_total, 6),
-            "static_all_legacy": round(static_all_total, 6),
-            "static_cost_matched": round(static_cost_total, 6),
-            "unconditional_top5": round(uncond_total, 6),
-            "membership_blend_static": round(membership_total, 6),
-            "routing_delta_vs_unconditional": round(dynamic_total - uncond_total, 6),
-            "timing_delta_vs_membership": round(dynamic_total - membership_total, 6),
-        },
+        "cash_only_periods": sum(budgets[label] == 0 for label in labels),
+        "results": {"static_cost_matched": None, **{k: round(v, 10) for k, v in totals.items()}},
+        "max_drawdown": drawdowns,
+        "curves": curves.to_dict("records"),
+        "baskets_frozen": baskets,
+        "volatility_scales": scales,
         "permutation": {
-            "n": cfg.permutations,
-            "p_value": round(p_value, 4),
-            "permuted_mean": round(float(permuted.mean()), 6),
-            "permuted_p95": round(float(np.quantile(permuted, 0.95)), 6),
+            "n": len(permuted),
+            "exceedances": exceedances,
+            "p_value": p_value,
+            "permuted_mean": float(permuted.mean()),
+            "permuted_p95": float(np.quantile(permuted, 0.95)),
+            "totals": permuted.tolist(),
         },
         "gates": gates,
-        "verdict": "ROUTING_SKILL_" + ("CONFIRMED" if all(gates.values()) else "NOT_CONFIRMED__" + "_".join(k.split("_")[0] for k, v in gates.items() if not v)),
-        "promotion_allowed": False,
-        "unconditional_top5_ids": uncond_ids,
+        "verdict": f"ROUTING_SKILL_NOT_CONFIRMED__{failed}" if failed else "DIAGNOSTIC_GATES_PASSED",
+        "unconditional_top5_ids": top,
     }
 
 
@@ -197,15 +245,13 @@ def main() -> int:
     import argparse
     import json
     from datetime import datetime
-    from pathlib import Path
-    import sys
 
     repo = Path(__file__).resolve().parents[2]
-    if str(repo) not in sys.path:
-        sys.path.insert(0, str(repo))
     from dashboard.lab_dashboard_data import (
         build_strategy_factory_components,
-        load_dashboard_payload,
+        FIVE_POINT_DIR,
+        load_csv,
+        strategy_regime_router_payload,
         load_portfolio_lab_components,
     )
 
@@ -213,10 +259,12 @@ def main() -> int:
     parser.add_argument("--extend-streams", action="store_true", help="RISK-044: estende gli stream con dati freschi (causale)")
     args = parser.parse_args()
 
-    components = load_portfolio_lab_components(limit=60) + build_strategy_factory_components(max_variants=48)
+    components = load_portfolio_lab_components(root=repo, limit=60) + build_strategy_factory_components(root=repo, max_variants=48)
     extension_coverage = None
     if args.extend_streams:
-        from src.experiments.stream_extension import component_recipe, extend_components, refresh_panel
+        from src.experiments.stream_extension import (
+            LEDGER_PATH, PANEL_DIR, component_recipe, extend_components, refresh_panel,
+        )
 
         symbols: set[str] = set()
         for component in components:
@@ -224,23 +272,26 @@ def main() -> int:
             if recipe:
                 symbols.update(recipe.symbols)
         print(f"RISK-044: refresh panel per {len(symbols)} simboli...", flush=True)
-        panels, panel_status = refresh_panel(symbols)
+        provider_audit = {}
+        panels, panel_status = refresh_panel(symbols, panel_dir=repo / PANEL_DIR, audit=provider_audit)
         stale = [s for s, st in panel_status.items() if st != "ok"]
         if stale:
             print(f"RISK-044: simboli stale/no_data (regola delisting attiva): {stale}", flush=True)
-        components, extension_coverage = extend_components(components, panels, panel_status)
+        components, extension_coverage = extend_components(components, panels, panel_status, ledger_path=repo / LEDGER_PATH)
         print(f"RISK-044 coverage: {extension_coverage}", flush=True)
-    payload = load_dashboard_payload(Path("."))
-    result = run_honest_baselines_trial(components, payload["strategy_regime_router"]["matrix"], payload["regime_map"])
+    regime_map = load_csv(repo / FIVE_POINT_DIR / "etf_largecap_regime_map.csv")
+    router = strategy_regime_router_payload(pd.DataFrame())["matrix"]
+    result = run_honest_baselines_trial(components, router, regime_map)
     if extension_coverage is not None:
         result["stream_extension_coverage"] = extension_coverage
-    out_dir = Path("experiments/runs") / f"honest_baselines_008_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        result.update(provider_audit)
+    out_dir = repo / "experiments/runs" / f"honest_baselines_008_r2_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     print("ARTIFACTS:", out_dir)
     print("VERDICT:", result["verdict"])
-    print(json.dumps({k: result[k] for k in ("pool", "results", "permutation", "gates")}, indent=2, default=str))
-    return 0
+    print(json.dumps({k: result[k] for k in ("status", "pool", "results", "gates")}, indent=2, default=str))
+    return 0 if result["status"] == "HONEST_BASELINES_TRIAL_COMPLETE" else 2
 
 
 if __name__ == "__main__":

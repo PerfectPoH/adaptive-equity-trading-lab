@@ -39,7 +39,9 @@ FALSE_FLAGS = {
 }
 
 
-def validate_transition_five_point_batch_gate(spec_dir: str | Path) -> dict[str, Any]:
+def validate_transition_five_point_batch_gate(
+    spec_dir: str | Path, *, input_paths: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     path = Path(spec_dir)
     checks: list[dict[str, str]] = []
     _check(checks, "spec_dir_exists", path.exists() and path.is_dir(), str(path))
@@ -51,6 +53,15 @@ def validate_transition_five_point_batch_gate(spec_dir: str | Path) -> dict[str,
         return _report(checks)
 
     manifest = json.loads((path / "batch_manifest.json").read_text(encoding="utf-8"))
+    # Validate exactly the input files the runner will open. Only paths
+    # are overridable. All governance flags must come from the checked spec.
+    permitted = {"snapshot_files", "active_only_trade_panel", "active_only_robustness_decision",
+                 "delisted_listing_date_decision", "smallcap_price_file"}
+    for key, value in (input_paths or {}).items():
+        if key not in permitted:
+            raise ValueError(f"Unknown input path {key}")
+        if value is not None:
+            manifest[key] = value
     blocked_actions = _read_csv_set(path / "blocked_actions.csv", "action")
     _check(checks, "trial_id", manifest.get("trial_id") == "TRANSITION-FIVE-POINT-BATCH-001", str(manifest.get("trial_id")))
     _check(

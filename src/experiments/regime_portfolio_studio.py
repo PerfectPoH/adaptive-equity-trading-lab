@@ -11,12 +11,16 @@ da ``_aggregate_curve`` e propagata in ogni summary.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pandas as pd
 
 from src.experiments.workbench_portfolio_engine import (
-    _aggregate_curve,
+    _calendar_days,
+    _drawdown,
+    _shared_curves,
+    _weighted_parts,
     build_component_return_matrix,
     run_portfolio_diagnostic,
 )
@@ -42,15 +46,15 @@ def component_strategy_family(component: dict[str, Any]) -> str:
         return "Regime Risk Engine"
     if "dollar" in haystack:
         return "Dollar-Bar Microstructure"
-    if "orb" in haystack or "9:30" in haystack or "opening range" in haystack:
+    if re.search(r"\borb\b", haystack) or "9:30" in haystack or "opening range" in haystack:
         return "9:30 AM ORB"
-    if any(token in haystack for token in ("catalyst", "pead", "form 4", "pdufa", "13d", "sec", "insider")):
+    if re.search(r"\bsec\b", haystack) or any(t in haystack for t in ("catalyst", "pead", "form 4", "pdufa", "13d", "insider")):
         return "Event Catalyst"
     if any(token in haystack for token in ("mean reversion", "reversion", "gaprev", "lowvol")):
         return "Mean Reversion"
     if any(token in haystack for token in ("momentum", "xmom")):
         return "Momentum"
-    return "Mean Reversion"
+    return "Unknown"
 
 
 def regime_allowed_components(
@@ -60,10 +64,13 @@ def regime_allowed_components(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split components into (allowed, blocked) for one regime."""
 
-    if router_matrix.empty:
-        return list(components), []
-    rows = router_matrix[router_matrix["regime_label"].astype(str).eq(str(regime))]
-    posture_by_family = {str(row["strategy_family"]): str(row["posture"]) for _, row in rows.iterrows()}
+    posture_by_family: dict[str, str] = {}
+    if {"regime_label", "strategy_family", "posture"}.issubset(router_matrix):
+        rows = router_matrix[router_matrix["regime_label"].astype(str).eq(str(regime))]
+        for family, group in rows.groupby("strategy_family"):
+            postures = group["posture"].astype(str).unique()
+            if len(postures) == 1:
+                posture_by_family[str(family)] = postures[0]
     allowed: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
     for component in components:
@@ -95,8 +102,8 @@ def optimize_basket_for_regime(
             "status": "NOT_ENOUGH_ALLOWED_COMPONENTS",
             "allowed_count": len(allowed),
             "blocked_count": len(blocked),
-            "basket_component_ids": [str(c.get("component_id")) for c in allowed],
-            "weights": {str(c.get("component_id")): 1.0 / max(len(allowed), 1) for c in allowed},
+            "basket_component_ids": [],
+            "weights": {},
             "summary": {},
             "promotion_allowed": False,
         }
@@ -105,12 +112,14 @@ def optimize_basket_for_regime(
     if search.get("search_performed") and search.get("best_basket_component_ids"):
         basket_ids = [str(item) for item in search["best_basket_component_ids"]]
         summary = dict(search.get("best_summary", {}))
-        weights = {component_id: 1.0 / len(basket_ids) for component_id in basket_ids}
+        weights = search["best_weights"]
     else:
         allocation = diagnostic.get("allocation", [])
         basket_ids = [str(row["component_id"]) for row in allocation]
         weights = {str(row["component_id"]): float(row["weight"]) for row in allocation}
         summary = dict(diagnostic.get("summary", {}))
+    summary["evaluated_candidate_count"] = int(search.get("evaluated_candidate_count", 0))
+    weights = _posture_weights(weights, allowed)
     return {
         "regime": regime,
         "status": "BASKET_SELECTED_DIAGNOSTIC_ONLY",
@@ -123,34 +132,70 @@ def optimize_basket_for_regime(
     }
 
 
-def regime_label_by_period(periods: pd.Index, regime_map: pd.DataFrame, *, default: str = "RANGE_NORMAL") -> dict[str, str]:
-    """Majority regime per date, forward-filled to each period label."""
-
-    if regime_map.empty or not {"date", "regime_label"}.issubset(regime_map.columns):
-        return {str(period): default for period in periods}
-    frame = regime_map.copy()
-    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
-    frame = frame.dropna(subset=["date", "regime_label"])
+def regime_label_by_period(
+    periods: pd.Index,
+    regime_map: pd.DataFrame,
+    *,
+    default: str = "UNKNOWN",
+    prior_close: bool = False,
+) -> dict[str, str]:
+    """As-of majority vote. Only retrospective charts may use the same close."""
+    keys = pd.Index(periods).astype(str)
+    result = dict.fromkeys(keys, default)
+    if regime_map.empty or not {"date", "regime_label"}.issubset(regime_map):
+        return result
+    frame = regime_map[["date", "regime_label"]].dropna().copy()
+    frame["date"] = _calendar_days(pd.Index(frame["date"]))
+    frame["regime_label"] = frame["regime_label"].astype(str).str.strip()
+    frame = frame.dropna().loc[lambda df: df["regime_label"].ne("")]
     if frame.empty:
-        return {str(period): default for period in periods}
+        return result
     majority = (
         frame.groupby(["date", "regime_label"], as_index=False)
         .size()
         .sort_values(["date", "size", "regime_label"], ascending=[True, False, True])
         .drop_duplicates("date")
-        .sort_values("date")
     )
-    dates = majority["date"].tolist()
-    labels = majority["regime_label"].astype(str).tolist()
-    mapping: dict[str, str] = {}
-    for period in periods:
-        parsed = pd.to_datetime(str(period), errors="coerce")
-        if pd.isna(parsed):
-            mapping[str(period)] = labels[-1]
-            continue
-        position = pd.Index(dates).searchsorted(parsed, side="right") - 1
-        mapping[str(period)] = labels[position] if position >= 0 else labels[0]
-    return mapping
+    days = _calendar_days(keys)
+    valid = days.notna()
+    side = "left" if prior_close else "right"
+    positions = pd.Index(majority["date"]).searchsorted(days[valid], side=side) - 1
+    known = positions >= 0
+    result.update(zip(keys[valid][known], majority["regime_label"].to_numpy()[positions[known]]))
+    return result
+
+
+def _posture_weights(weights: dict[str, float], allowed: list[dict[str, Any]]) -> dict[str, float]:
+    """A REDUCE sleeve leaves half its target in cash, even if all are reduced."""
+    multipliers = {str(c["component_id"]): c["regime_weight_multiplier"] for c in allowed}
+    return {key: w * multipliers[key] for key, w in weights.items() if key in multipliers and w > 0}
+
+
+def _basket_parts(matrix: pd.DataFrame, weights: dict[str, float]) -> pd.DataFrame:
+    """Redistribute missing sleeves within the chosen exposure only."""
+    active = pd.Series({k: w for k, w in weights.items() if k in matrix and w > 0}, dtype=float)
+    if active.empty:
+        return pd.DataFrame(index=matrix.index)
+    exposure = min(1.0, sum(weights.values()))
+    return _weighted_parts(matrix, active) * exposure
+
+
+def _replay_parts(
+    matrix: pd.DataFrame,
+    baskets: dict[str, dict[str, Any]],
+    regime_of: dict[str, str],
+) -> tuple[pd.DataFrame, pd.Series]:
+    labels = pd.Series([regime_of.get(str(p), "UNKNOWN") for p in matrix.index], index=matrix.index)
+    parts = pd.DataFrame(0.0, index=matrix.index, columns=matrix.columns)
+    counts = pd.Series(0, index=matrix.index)
+    for label, rows in labels.groupby(labels, sort=False):
+        weights = baskets.get(label, {}).get("weights", {})
+        sub = matrix.loc[rows.index]
+        block = _basket_parts(sub, weights)
+        if not block.empty:
+            parts.loc[rows.index, block.columns] = block.to_numpy()
+            counts.loc[rows.index] = sub[block.columns].notna().sum(axis=1)
+    return parts, counts
 
 
 def compose_regime_switching_portfolio(
@@ -168,43 +213,20 @@ def compose_regime_switching_portfolio(
     if matrix.empty:
         return {"status": "NO_RETURN_STREAMS", "summary": {}, "curves": pd.DataFrame(), "promotion_allowed": False}
     regime_of = regime_label_by_period(matrix.index, regime_map)
-    dynamic_returns: list[float] = []
-    active_regimes: list[str] = []
-    used_components: list[int] = []
-    for period in matrix.index:
-        regime = regime_of[str(period)]
-        basket = baskets_by_regime.get(regime, {})
-        weights = basket.get("weights", {})
-        alive = {
-            component_id: weight
-            for component_id, weight in weights.items()
-            if component_id in matrix.columns and pd.notna(matrix.loc[period, component_id]) and weight > 0
-        }
-        total = sum(alive.values())
-        if total > 0:
-            value = sum(float(matrix.loc[period, cid]) * (w / total) for cid, w in alive.items())
-        else:
-            value = 0.0
-        dynamic_returns.append(value)
-        active_regimes.append(regime)
-        used_components.append(len(alive))
-    dynamic = pd.Series(dynamic_returns, index=matrix.index, dtype=float)
-    static = matrix.mean(axis=1, skipna=True).fillna(0.0)
-    joint = pd.concat([dynamic, static])
-    _, mode = _aggregate_curve(joint)
-    if mode == "compounded":
-        dynamic_curve = (1.0 + dynamic.fillna(0.0)).cumprod() - 1.0
-        static_curve = (1.0 + static.fillna(0.0)).cumprod() - 1.0
-    else:
-        dynamic_curve = dynamic.fillna(0.0).cumsum()
-        static_curve = static.fillna(0.0).cumsum()
-    dynamic_dd = dynamic_curve - dynamic_curve.cummax()
-    static_dd = static_curve - static_curve.cummax()
+    parts, used_components = _replay_parts(matrix, baskets_by_regime, regime_of)
+    active_regimes = [regime_of[str(day)] for day in matrix.index]
+    paths, mode = _shared_curves(
+        pd.DataFrame({"dynamic": parts.sum(axis=1), "static": matrix.mean(axis=1, skipna=True)}),
+        additive=any(c.get("return_kind") == "trade_sum" for c in components),
+    )
+    dynamic_curve, static_curve = paths["dynamic"], paths["static"]
+    dynamic_dd = _drawdown(dynamic_curve, mode)
+    static_dd = _drawdown(static_curve, mode)
     curves = pd.DataFrame(
         {
             "period": [str(p) for p in matrix.index],
             "regime": active_regimes,
-            "alive_components": used_components,
+            "alive_components": used_components.to_numpy(),
             "dynamic": dynamic_curve.to_numpy(),
             "static": static_curve.to_numpy(),
             "dynamic_drawdown": dynamic_dd.to_numpy(),

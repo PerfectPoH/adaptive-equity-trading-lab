@@ -38,6 +38,13 @@ DEFAULT_PANEL = [
 
 
 def run_outlier_resistant_diagnostic_harness() -> dict[str, Any]:
+    missing = [row["path"] for row in DEFAULT_PANEL if not Path(row["path"]).is_file()]
+    if missing:
+        return {
+            "decision": "MISSING_TRADE_LOGS", "missing": missing,
+            "backtest_performed": False, "provider_query_performed": False,
+            "promotion_allowed": False,
+        }
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     diagnostics = [diagnose_trade_log(row["candidate_id"], row["label"], Path(row["path"])) for row in DEFAULT_PANEL]
     diagnostics = sorted(diagnostics, key=lambda row: (row["robustness_score"], row["trade_count"]), reverse=True)
@@ -191,7 +198,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args(argv)
     if not args.validate_only:
-        run_outlier_resistant_diagnostic_harness()
+        decision = run_outlier_resistant_diagnostic_harness()
+        if decision["decision"] == "MISSING_TRADE_LOGS":
+            print(json.dumps(decision, indent=2))
+            return 2
     report = validate_outlier_resistant_diagnostic_harness()
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["status"] == "pass" else 1

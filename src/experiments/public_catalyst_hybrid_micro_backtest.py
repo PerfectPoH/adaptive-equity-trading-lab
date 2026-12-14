@@ -233,7 +233,7 @@ def _max_drawdown(trade_frame: pd.DataFrame) -> float:
     curve = trade_frame.copy()
     curve["date"] = pd.to_datetime(curve["exit_date"])
     grouped = curve.groupby("date")["weighted_net_return"].sum().sort_index().cumsum()
-    drawdown = grouped - grouped.cummax()
+    drawdown = grouped - grouped.cummax().clip(lower=0.0)
     return float(drawdown.min()) if not drawdown.empty else 0.0
 
 

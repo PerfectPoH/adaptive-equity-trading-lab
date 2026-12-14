@@ -23,13 +23,15 @@ import numpy as np
 import pandas as pd
 
 from src.experiments.regime_portfolio_studio import (
+    _posture_weights,
+    _replay_parts,
     regime_allowed_components,
     regime_label_by_period,
     run_regime_studio,
 )
 from src.experiments.workbench_portfolio_engine import (
-    _aggregate_curve,
-    _component_return_series,
+    _drawdown,
+    _shared_curves,
     build_component_return_matrix,
 )
 from src.validation.deflated_sharpe import deflated_sharpe_ratio_from_returns, sample_sharpe_ratio
@@ -60,23 +62,9 @@ class OosConfig:
 def truncate_components(components: list[dict[str, Any]], cutoff: pd.Timestamp) -> list[dict[str, Any]]:
     """Copy components keeping only the stream strictly before the cutoff."""
 
-    truncated: list[dict[str, Any]] = []
-    for component in components:
-        series = _component_return_series(component)
-        if series.empty:
-            continue
-        dates = pd.to_datetime(series.index, errors="coerce")
-        keep = series[(dates.notna()) & (dates < cutoff)]
-        if keep.empty:
-            continue
-        clone = dict(component)
-        clone["inline_returns"] = [
-            {"period": str(period), "net_return": float(value)} for period, value in keep.items()
-        ]
-        clone["trade_list_path"] = ""
-        clone["equity_curve_path"] = ""
-        truncated.append(clone)
-    return truncated
+    matrix = build_component_return_matrix(components)
+    dates = pd.to_datetime(matrix.index)
+    return _components_from_matrix(matrix.loc[dates < cutoff], components)
 
 
 def _vol_normalized_matrix(
@@ -120,7 +108,15 @@ def _components_from_matrix(
         series = matrix_slice[column].dropna()
         if series.empty:
             continue
-        clone = dict(base)
+        # Do not let full-history decisions, warning counts, P&L or sample
+        # sizes act as tie-breakers for selection before the boundary.
+        clone = {k: base[k] for k in (
+            "component_id", "template", "strategy_name", "analysis_mode", "source", "cost_bps"
+        ) if k in base}
+        clone.update(
+            decision="IN_SAMPLE_DIAGNOSTIC", promotion_allowed=False, bias_warnings=[],
+            net_return_sum=float(series.sum()), trade_count=int(series.size),
+        )
         clone["inline_returns"] = [
             {"period": str(period), "net_return": float(value)} for period, value in series.items()
         ]
@@ -137,32 +133,12 @@ def _replay(
 ) -> tuple[pd.Series, pd.Series, pd.DataFrame]:
     """Dynamic (frozen baskets) e static (equal weight) sullo stesso indice."""
 
-    dynamic_values: list[float] = []
-    contribution: dict[str, float] = {}
-    for period in matrix.index:
-        regime = regime_of[str(period)]
-        weights = baskets_by_regime.get(regime, {}).get("weights", {})
-        alive = {
-            cid: w
-            for cid, w in weights.items()
-            if cid in matrix.columns and pd.notna(matrix.loc[period, cid]) and w > 0
-        }
-        total = sum(alive.values())
-        value = 0.0
-        if total > 0:
-            for cid, w in alive.items():
-                part = float(matrix.loc[period, cid]) * (w / total)
-                value += part
-                contribution[cid] = contribution.get(cid, 0.0) + part
-        dynamic_values.append(value)
-    dynamic = pd.Series(dynamic_values, index=matrix.index, dtype=float)
+    parts, _ = _replay_parts(matrix, baskets_by_regime, regime_of)
+    dynamic = parts.sum(axis=1)
     static = matrix.mean(axis=1, skipna=True).fillna(0.0)
-    contrib = (
-        pd.DataFrame({"component_id": list(contribution), "oos_contribution": list(contribution.values())})
-        .sort_values("oos_contribution", ascending=False)
-        .reset_index(drop=True)
-    )
-    return dynamic, static, contrib
+    active = parts.loc[:, parts.ne(0).any()]
+    contrib = active.sum().rename_axis("component_id").rename("oos_contribution").reset_index()
+    return dynamic, static, contrib.sort_values("oos_contribution", ascending=False, ignore_index=True)
 
 
 def _capital_simulation(returns: pd.Series, exposure: float, clip: float) -> dict[str, float]:
@@ -171,7 +147,7 @@ def _capital_simulation(returns: pd.Series, exposure: float, clip: float) -> dic
     clipped = returns.clip(-clip, clip)
     clipped_count = int((returns != clipped).sum())
     equity = (1.0 + exposure * clipped.fillna(0.0)).cumprod()
-    drawdown = equity / equity.cummax() - 1.0
+    drawdown = _drawdown(equity - 1.0, "compounded")
     return {
         "final_return_pct": round(float(equity.iloc[-1] - 1.0) * 100.0, 4),
         "max_drawdown_pct": round(float(drawdown.min()) * 100.0, 4),
@@ -187,6 +163,7 @@ def preregistered_rule_baskets(
     router_matrix: pd.DataFrame,
     *,
     top_k: int,
+    min_periods: int = 60,
 ) -> dict[str, dict[str, Any]]:
     """Regola FISSA, zero ricerca: per ogni regime prendi i top-k componenti
     ammessi per Sharpe in-sample, pesi uguali. Multiplicita' = 1 regola."""
@@ -199,7 +176,7 @@ def preregistered_rule_baskets(
     sharpe_by_id: dict[str, float] = {}
     for column in pre_matrix.columns:
         series = pre_matrix[column].dropna()
-        if len(series) >= 60:
+        if len(series) >= min_periods and series.std() > 0:
             sharpe_by_id[str(column)] = sample_sharpe_ratio(series.to_numpy())
     baskets: dict[str, dict[str, Any]] = {}
     for regime in regimes:
@@ -216,7 +193,7 @@ def preregistered_rule_baskets(
             "allowed_count": len(allowed),
             "blocked_count": len(blocked),
             "basket_component_ids": ids,
-            "weights": {cid: 1.0 / len(ids) for cid in ids} if ids else {},
+            "weights": _posture_weights({cid: 1.0 / len(ids) for cid in ids}, ranked),
             "summary": {"selection_rule": f"top_{top_k}_in_sample_sharpe_equal_weight"},
             "promotion_allowed": False,
         }
@@ -248,14 +225,24 @@ def run_studio_oos_validation(
         )
 
     # 1-2. selezione congelata sui soli dati pre-cutoff
-    pre_matrix = full_matrix[(full_dates.notna()) & (full_dates < cutoff)]
-    if cfg.vol_normalize:
-        in_sample = _components_from_matrix(pre_matrix, components)
-    else:
-        in_sample = truncate_components(components, cutoff)
+    if cfg.selection_mode not in {"rule", "search"}:
+        raise ValueError("selection_mode must be rule or search")
+    if cfg.min_in_sample_periods < 2 or cfg.min_oos_periods < 2 or cfg.rule_top_k < 1:
+        raise ValueError("Insufficient minimum periods or top-k")
+    if pd.isna(cutoff) or cutoff.tzinfo is not None:
+        raise ValueError("Expected a valid, timezone-naive cutoff")
+    if cfg.target_vol <= 0 or cfg.max_scale <= 0:
+        raise ValueError("Volatility scale must be positive")
+    ineligible = full_matrix.loc[full_dates < cutoff].count() < cfg.min_in_sample_periods
+    full_matrix = full_matrix.loc[:, ~ineligible].dropna(how="all")
+    full_dates = pd.to_datetime(full_matrix.index)
+    pre_matrix = full_matrix.loc[full_dates < cutoff]
+    if pre_matrix.empty:
+        return {"status": "INSUFFICIENT_TRAINING_DATA", "promotion_allowed": False}
+    in_sample = _components_from_matrix(pre_matrix, components)
     if cfg.selection_mode == "rule":
-        baskets = preregistered_rule_baskets(in_sample, pre_matrix, router_matrix, top_k=cfg.rule_top_k)
-        trial_count = 2.0  # minimo tecnico DSR: una regola fissa, zero ricerca
+        baskets = preregistered_rule_baskets(in_sample, pre_matrix, router_matrix, top_k=cfg.rule_top_k, min_periods=cfg.min_in_sample_periods)
+        trial_count = 1.0  # one fixed rule, no subset search
     else:
         studio = run_regime_studio(in_sample, router_matrix, regime_map, policy=cfg.policy)
         baskets = studio["baskets_by_regime"]
@@ -263,8 +250,7 @@ def run_studio_oos_validation(
         for basket in baskets.values():
             summary = basket.get("summary", {}) or {}
             trial_count += float(summary.get("evaluated_candidate_count", 0) or 0)
-        if trial_count <= 0:
-            trial_count = float(max(len(baskets), 1) * 10)  # fallback conservativo
+        trial_count = max(trial_count, 1.0)
 
     # 3. replay OOS sugli stream completi (stessa scala della selezione)
     matrix = full_matrix
@@ -272,39 +258,41 @@ def run_studio_oos_validation(
     oos_matrix = matrix[(dates.notna()) & (dates >= cutoff)]
     if len(oos_matrix) < cfg.min_oos_periods:
         return {"status": "INSUFFICIENT_OOS_PERIODS", "oos_periods": int(len(oos_matrix)), "promotion_allowed": False}
-    regime_of = regime_label_by_period(oos_matrix.index, regime_map)
+    regime_of = regime_label_by_period(oos_matrix.index, regime_map, prior_close=True)
     dynamic, static, contrib = _replay(oos_matrix, baskets, regime_of)
 
-    dynamic_curve, mode = _aggregate_curve(dynamic)
-    static_curve, _ = _aggregate_curve(pd.concat([static, dynamic]).iloc[: len(static)])  # stessa modalita'
-    if mode == "additive":
-        static_curve = static.fillna(0.0).cumsum()
-    dynamic_dd = dynamic_curve - dynamic_curve.cummax()
+    if dynamic.std() <= 0:
+        return {"status": "NO_ROUTED_VARIATION", "promotion_allowed": False}
 
-    # 4a. ex-top3: rimuovi i 3 componenti che hanno contribuito di piu'
+    # Remove the leading contributors and rerun with the original gross
+    # exposure spread over the remaining sleeves of each basket.
     top3 = contrib.head(3)["component_id"].tolist()
-    reduced_baskets = {
-        regime: {
-            **basket,
-            "weights": {cid: w for cid, w in basket.get("weights", {}).items() if cid not in top3},
-        }
-        for regime, basket in baskets.items()
-    }
+    reduced_baskets = {}
+    for regime, basket in baskets.items():
+        weights = basket.get("weights", {})
+        remaining = {key: w for key, w in weights.items() if key not in top3}
+        if sum(remaining.values()) > 0:
+            scale = sum(weights.values()) / sum(remaining.values())
+            remaining = {key: w * scale for key, w in remaining.items()}
+        reduced_baskets[regime] = {"weights": remaining}
     dynamic_ex3, _, _ = _replay(oos_matrix, reduced_baskets, regime_of)
-    ex3_total = float(dynamic_ex3.sum())
-    sign_flip = (float(dynamic.sum()) > 0) != (ex3_total > 0) if float(dynamic.sum()) != 0 else False
+    paths, mode = _shared_curves(pd.DataFrame({"dynamic": dynamic, "static": static, "ex3": dynamic_ex3}))
+    dynamic_curve, static_curve = paths["dynamic"], paths["static"]
+    dynamic_dd = _drawdown(dynamic_curve, mode)
+    ex3_total = float(paths["ex3"].iloc[-1])
+    sign_flip = bool((dynamic_curve.iloc[-1] > 0) != (ex3_total > 0)) if dynamic_curve.iloc[-1] else False
 
     # 4b. DSR sulla serie OOS giornaliera, deflazionata dai trial della ricerca
     component_sharpes = [
         sample_sharpe_ratio(matrix[c][dates < cutoff].dropna().to_numpy())
         for c in matrix.columns
-        if matrix[c][dates < cutoff].notna().sum() >= 60
+        if pre_matrix[c].count() >= cfg.min_in_sample_periods and pre_matrix[c].std() > 0
     ]
     sharpe_std = float(np.nanstd(np.asarray(component_sharpes, dtype=float), ddof=1)) if len(component_sharpes) > 2 else 1.0
     sharpe_std = max(sharpe_std, 1e-6)
     dsr = deflated_sharpe_ratio_from_returns(
         dynamic.fillna(0.0).to_numpy(),
-        trial_count=max(trial_count, 2.0),
+        trial_count=trial_count,
         sharpe_std=sharpe_std,
         confidence_threshold=cfg.dsr_confidence,
     )
@@ -380,6 +368,7 @@ def run_studio_oos_validation(
         "baskets_frozen": {
             regime: {
                 "components": basket.get("basket_component_ids", []),
+                "weights": basket.get("weights", {}),
                 "allowed": basket.get("allowed_count"),
                 "blocked": basket.get("blocked_count"),
             }
