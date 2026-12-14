@@ -31,3 +31,13 @@ Desktop.ini
 streamlit*.log
 
 venv/
+
+# Local replays, provider caches and private settings
+experiments/replica_ledger/ledger_r2.json
+experiments/replica_ledger/ledger_r2.tmp
+data/snapshots/replica_panel/
+.env.*
+!.env.example
+.ruff_cache/
+.coverage
+htmlcov/
