@@ -179,7 +179,7 @@ def _operational_candidates(candidate_export: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=["as_of_ts"])
     data = candidate_export.copy()
     if "operational_candidate" in data.columns:
-        data = data[data["operational_candidate"].fillna(False).astype(bool)].copy()
+        data = data[data["operational_candidate"].astype("boolean").fillna(False).astype(bool)].copy()
     data["as_of_ts"] = pd.to_datetime(data.get("as_of"), errors="coerce").dt.normalize()
     return data.dropna(subset=["as_of_ts"])
 
