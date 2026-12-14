@@ -172,7 +172,7 @@ def _candidate_dates(candidate_export: pd.DataFrame) -> list[pd.Timestamp]:
 def _operational_candidates(candidate_export: pd.DataFrame) -> pd.DataFrame:
     if candidate_export.empty or "operational_candidate" not in candidate_export.columns:
         return pd.DataFrame(columns=candidate_export.columns)
-    return candidate_export[candidate_export["operational_candidate"].fillna(False).astype(bool)].copy()
+    return candidate_export[candidate_export["operational_candidate"].astype("boolean").fillna(False).astype(bool)].copy()
 
 
 def _benchmark_window(

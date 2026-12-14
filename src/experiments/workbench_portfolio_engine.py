@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from pandas.errors import EmptyDataError
 
@@ -37,8 +38,10 @@ def _jsonable(value: Any) -> Any:
         return {str(key): _jsonable(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_jsonable(item) for item in value]
+    if isinstance(value, (np.floating, float)) and not np.isfinite(value):
+        return None
     if hasattr(value, "item"):
-        return value.item()
+        return _jsonable(value.item())
     if pd.isna(value) if not isinstance(value, (dict, list, tuple, str)) else False:
         return None
     return value
@@ -118,34 +121,34 @@ def build_component_return_matrix(
     """
 
     series_by_component: dict[str, pd.Series] = {}
+    seen: set[str] = set()
     for component in components:
+        key = str(component.get("component_id") or "").strip()
+        if not key or key in seen:
+            raise ValueError(f"Each stream needs a distinct, non-empty component_id ({key!r})")
+        seen.add(key)
         series = _component_return_series(component)
-        if series.empty:
-            continue
-        if require_real_dates and not _has_real_date_index(series):
-            continue
-        series_by_component[str(component["component_id"])] = series
-    if not series_by_component:
-        return pd.DataFrame()
-    matrix = pd.DataFrame(series_by_component)
-    return matrix.sort_index()
+        if require_real_dates and not series.empty:
+            # Combine calendar dates, ISO timestamps and multiple exits on the
+            # same local day. Do not mix synthetic steps with real observations.
+            dates = _calendar_days(series.index)
+            series = series.groupby(dates, sort=True).sum(min_count=1).dropna()
+        if not series.empty:
+            series_by_component[key] = series
+    return pd.DataFrame(series_by_component).sort_index()
+
+
+def _calendar_days(index: pd.Index) -> pd.Index:
+    # Preserve the market's local calendar day across UTC offsets. Only a
+    # complete ISO timestamp or date is a valid observation, never a step ID.
+    raw = pd.Index(index).astype(str).str.strip()
+    valid = raw.str.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
+    dates = pd.to_datetime(raw.where(valid), format="ISO8601", utc=True, errors="coerce")
+    return raw.str[:10].where(dates.notna())
 
 
 def _has_real_date_index(series: pd.Series) -> bool:
-    """Return True if at least one index entry parses as a real date.
-
-    Synthetic placeholders look like ``step-00001`` and have no calendar
-    meaning; matrices made only of those cannot be aligned with anything.
-    """
-
-    if series.empty:
-        return False
-    # Reject obvious non-dates (synthetic step markers and similar
-    # placeholders) without invoking pandas' slow generic date parser.
-    import re
-
-    pattern = re.compile(r"^\d{4}-\d{2}-\d{2}")
-    return any(pattern.match(str(idx)) for idx in series.index)
+    return bool(_calendar_days(series.index).notna().any())
 
 
 def _compound_cumulative_returns(returns: pd.Series) -> pd.Series:
@@ -168,7 +171,7 @@ def _compound_cumulative_returns(returns: pd.Series) -> pd.Series:
 COMPOUNDING_MAX_ABS_RETURN = 0.5
 
 
-def _aggregate_curve(returns: pd.Series) -> tuple[pd.Series, str]:
+def _aggregate_curve(returns: pd.Series, *, additive: bool = False) -> tuple[pd.Series, str]:
     """Build the cumulative curve with an honest aggregation mode.
 
     Returns ``(curve, mode)`` where mode is ``"compounded"`` when every
@@ -180,7 +183,7 @@ def _aggregate_curve(returns: pd.Series) -> tuple[pd.Series, str]:
     if returns.empty:
         return returns, "compounded"
     filled = returns.fillna(0.0).astype(float)
-    if float(filled.abs().max()) <= COMPOUNDING_MAX_ABS_RETURN:
+    if not additive and float(filled.abs().max()) <= COMPOUNDING_MAX_ABS_RETURN:
         return (1.0 + filled).cumprod() - 1.0, "compounded"
     return filled.cumsum(), "additive"
 
@@ -197,38 +200,67 @@ def _active_period_mean(matrix: pd.DataFrame) -> pd.Series:
     return matrix.mean(axis=1, skipna=True)
 
 
+def _drawdown(curve: pd.Series, mode: str) -> pd.Series:
+    """Drawdown against starting wealth as well as all previous peaks."""
+    peak = curve.cummax().clip(lower=0.0)
+    if mode == "compounded":
+        return (1.0 + curve) / (1.0 + peak) - 1.0
+    return curve - peak
+
+
+def _shared_curves(returns: pd.DataFrame, *, additive: bool = False) -> tuple[pd.DataFrame, str]:
+    """Apply one unit convention to all lines in a comparison."""
+    values = returns.fillna(0.0).astype(float)
+    if additive or (values.abs() > COMPOUNDING_MAX_ABS_RETURN).any().any():
+        return values.cumsum(), "additive"
+    return (1.0 + values).cumprod() - 1.0, "compounded"
+
+
+def _period_returns(periods, values) -> pd.Series:
+    numeric = pd.to_numeric(pd.Series(list(values)), errors="coerce").astype(float)
+    series = pd.Series(numeric.to_numpy(), index=list(periods))
+    series = series[np.isfinite(series)]
+    return series.groupby(level=0).sum(min_count=1).dropna().sort_index()
+
+
 def _component_return_series(component: dict[str, Any]) -> pd.Series:
-    inline_returns = component.get("inline_returns", [])
-    if isinstance(inline_returns, list) and inline_returns:
-        periods = [str(row.get("period", f"step-{index:05d}")) for index, row in enumerate(inline_returns, start=1) if isinstance(row, dict)]
-        values = [float(row.get("net_return", 0.0) or 0.0) for row in inline_returns if isinstance(row, dict)]
-        if periods and len(periods) == len(values):
-            return pd.Series(values, index=periods).groupby(level=0).sum().sort_index()
-    equity_value = str(component.get("equity_curve_path", ""))
-    trade_value = str(component.get("trade_list_path", ""))
-    equity_path = Path(equity_value) if equity_value else None
-    trade_path = Path(trade_value) if trade_value else None
-    if equity_path and equity_path.exists():
+    rows = component.get("inline_returns")
+    if isinstance(rows, list) and rows:
+        records = [row for row in rows if isinstance(row, dict)]
+        return _period_returns(
+            [str(row.get("period", f"step-{i:05d}")) for i, row in enumerate(records, 1)],
+            [row.get("net_return") for row in records],
+        )
+    equity_path = Path(component.get("equity_curve_path") or "")
+    trade_path = Path(component.get("trade_list_path") or "")
+    if equity_path.is_file():
         equity = _safe_read_csv(equity_path)
         if {"date", "cumulative_net_return"}.issubset(equity.columns):
             frame = equity.copy()
-            frame["period"] = pd.to_datetime(frame["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            frame["period"] = _calendar_days(pd.Index(frame["date"]))
+            frame["balance"] = pd.to_numeric(frame["cumulative_net_return"], errors="coerce")
             if frame["period"].isna().all():
-                frame["period"] = frame.get("step", pd.Series(range(1, len(frame) + 1))).map(lambda item: f"step-{int(item):05d}")
-            cumulative = pd.to_numeric(frame["cumulative_net_return"], errors="coerce").fillna(0.0)
-            returns = cumulative.diff().fillna(cumulative)
-            return pd.Series(returns.to_numpy(), index=frame["period"]).groupby(level=0).sum().sort_index()
-    if trade_path and trade_path.exists():
+                frame["period"] = [f"step-{i:05d}" for i in range(1, len(frame) + 1)]
+            ordered = frame.dropna(subset=["period", "balance"]).sort_values("period", kind="stable")
+            cumulative = ordered.groupby("period")["balance"].last()
+            if not cumulative.empty:
+                return cumulative.diff().fillna(cumulative).replace([np.inf, -np.inf], np.nan).dropna()
+    if trade_path.is_file():
         trades = _safe_read_csv(trade_path)
-        if "net_return" in trades.columns:
-            date_column = "entry_date" if "entry_date" in trades.columns else "exit_date"
-            if date_column in trades.columns:
-                periods = pd.to_datetime(trades[date_column], errors="coerce").dt.strftime("%Y-%m-%d")
+        if "net_return" in trades:
+            if "exit_date" in trades:
+                periods = trades["exit_date"]
             else:
-                periods = pd.Series([f"step-{index:05d}" for index in range(1, len(trades) + 1)])
-            values = pd.to_numeric(trades["net_return"], errors="coerce").fillna(0.0)
-            return pd.Series(values.to_numpy(), index=periods).groupby(level=0).sum().sort_index()
+                periods = [f"step-{i:05d}" for i in range(1, len(trades) + 1)]
+            return _period_returns(periods, trades["net_return"])
     return pd.Series(dtype=float)
+
+
+def _weighted_parts(matrix: pd.DataFrame, weights: pd.Series) -> pd.DataFrame:
+    """Attribute the same per-period weights as the return calculation."""
+    aligned = matrix.reindex(columns=weights.index)
+    active = aligned.notna().mul(weights, axis=1).sum(axis=1)
+    return aligned.mul(weights, axis=1).div(active.where(active > 0), axis=0).fillna(0.0)
 
 
 def build_portfolio_allocation(
@@ -316,7 +348,7 @@ def _sleeve_weights(components: list[dict[str, Any]], *, max_convex_weight: floa
 
 def _classify_sleeve(component: dict[str, Any]) -> str:
     template = str(component.get("template", "")).lower()
-    if any(token in template for token in ("pdufa", "catalyst", "13d", "form 4", "insider", "sec")):
+    if re.search(r"\bsec\b", template) or any(t in template for t in ("pdufa", "catalyst", "13d", "form 4", "insider")):
         return "convex"
     if any(token in template for token in ("orb", "9:30", "dollar", "momentum", "custom")):
         return "tactical"
@@ -376,23 +408,13 @@ def run_portfolio_diagnostic(
         max_convex_weight=max_convex_weight,
     )
     weights = pd.Series({row["component_id"]: row["weight"] for row in allocation}, dtype=float)
-    # NaN-aware weighting: NaN returns drop out of both the numerator (sum)
-    # and the denominator (active weight). The result is the portfolio
-    # return restricted to alive components for each period.
-    aligned = matrix.reindex(columns=weights.index) if not matrix.empty else pd.DataFrame()
-    weighted_matrix = aligned.mul(weights, axis=1) if not aligned.empty else pd.DataFrame()
-    if not weighted_matrix.empty:
-        active_weight = aligned.notna().astype(float).mul(weights, axis=1).sum(axis=1)
-        # Use float NaN (not pd.NA) so downstream astype(float) stays valid.
-        denom = active_weight.where(active_weight > 0, other=float("nan"))
-        returns = weighted_matrix.sum(axis=1, skipna=True).divide(denom)
-        returns = returns.astype(float).fillna(0.0)
-    else:
-        returns = pd.Series(dtype=float)
-    cumulative, aggregation_mode = _aggregate_curve(returns)
-    running_peak = cumulative.cummax()
-    drawdown = cumulative - running_peak
-    contribution = weighted_matrix.sum(axis=0, skipna=True).sort_values(ascending=False) if not weighted_matrix.empty else pd.Series(dtype=float)
+    exposure = min(1.0, float(weights.sum()))
+    weighted_matrix = _weighted_parts(matrix, weights) * exposure
+    returns = weighted_matrix.sum(axis=1)
+    additive = any(c.get("return_kind") == "trade_sum" for c in components)
+    cumulative, aggregation_mode = _aggregate_curve(returns, additive=additive)
+    drawdown = _drawdown(cumulative, aggregation_mode)
+    contribution = weighted_matrix.sum(axis=0).sort_values(ascending=False)
     correlation = matrix.reindex(columns=weights.index).corr().fillna(0.0) if len(weights) > 1 else pd.DataFrame()
     gate_panel = _build_gate_panel(components, matrix, allocation, returns, drawdown, contribution, correlation)
     final_decision = _build_final_decision(gate_panel, returns, components)
@@ -432,13 +454,14 @@ def run_portfolio_diagnostic(
     summary = {
         "portfolio_signature": signature,
         "component_count": len(allocation),
+        "cash_weight": round(1.0 - exposure, 8),
         "period_count": int(len(returns)),
         "policy": policy,
         "total_net_return": round(float(returns.sum() if not returns.empty else 0.0), 8),
         "total_net_return_compounded": round(float(cumulative.iloc[-1] if not cumulative.empty else 0.0), 8),
         "aggregation_mode": aggregation_mode,
         "max_drawdown": round(float(drawdown.min() if not drawdown.empty else 0.0), 8),
-        "max_drawdown_pct": round(float((drawdown.min() if not drawdown.empty else 0.0) * 100.0), 4),
+        "max_drawdown_pct": round(float(drawdown.min()) * 100.0, 4) if aggregation_mode == "compounded" and not drawdown.empty else None,
         "time_underwater_ratio": round(float((drawdown < 0).mean() if not drawdown.empty else 0.0), 8),
         "top_component_contribution": round(float((contribution.iloc[0] / max(contribution[contribution > 0].sum(), 1e-12)) if not contribution.empty and contribution.iloc[0] > 0 else 0.0), 8),
         "high_correlation_pair_count": len(high_correlation_pairs),
@@ -577,7 +600,7 @@ def _ex_best_return(matrix: pd.DataFrame, allocation: list[dict[str, Any]], best
         return 0.0
     total_weight = sum(float(row["weight"]) for row in remaining) or 1.0
     weights = pd.Series({row["component_id"]: float(row["weight"]) / total_weight for row in remaining})
-    return float(matrix.reindex(columns=weights.index, fill_value=0.0).mul(weights, axis=1).sum(axis=1).sum())
+    return float(_weighted_parts(matrix, weights).sum().sum())
 
 
 def _average_abs_correlation(correlation: pd.DataFrame) -> float:
@@ -649,7 +672,7 @@ def _build_strategy_deduplication(
         if same_generated_recipe:
             union(left, right)
             reasons[frozenset({left, right})] = "same_generated_strategy_recipe"
-        elif same_template and same_mode and abs(corr_value) >= 0.98:
+        elif same_template and same_mode and corr_value >= 0.98:
             union(left, right)
             reasons[frozenset({left, right})] = "same_template_and_near_identical_returns"
 
@@ -690,7 +713,7 @@ def _build_strategy_deduplication(
         "removed_component_count": removed_count,
         "deduped_component_ids": [component_id for component_id in allocation_ids if component_id in set(deduped)],
         "groups": groups,
-        "rule": "same generated recipe OR same template + same analysis mode + absolute return correlation >= 0.98",
+        "rule": "same generated recipe OR same template + same analysis mode + positive return correlation >= 0.98",
     }
 
 
@@ -762,6 +785,7 @@ def _build_portfolio_search(
         "best_basket_component_ids": best.get("component_ids", []),
         "best_component_labels": [_component_display_label(component_id, component_by_id) for component_id in best.get("component_ids", [])],
         "best_summary": best.get("summary", {}),
+        "best_weights": best.get("weights", {}),
         "top_candidates": evaluations[:0] if not evaluations else sorted(evaluations, key=lambda row: row["robust_score"], reverse=True)[:5],
         "overfit_controls": _portfolio_search_controls(max_pool_size, max_subset_size, max_candidates),
         "promotion_allowed": False,
@@ -810,14 +834,12 @@ def _evaluate_search_basket(
         max_convex_weight=max_convex_weight,
     )
     weights = pd.Series({row["component_id"]: row["weight"] for row in allocation}, dtype=float)
-    aligned = subset_matrix.reindex(columns=weights.index)
-    weighted = aligned.mul(weights, axis=1)
-    active_weight = aligned.notna().astype(float).mul(weights, axis=1).sum(axis=1)
-    denom = active_weight.where(active_weight > 0, other=float("nan"))
-    returns = weighted.sum(axis=1, skipna=True).divide(denom).astype(float).fillna(0.0)
-    cumulative, aggregation_mode = _aggregate_curve(returns)
-    drawdown = cumulative - cumulative.cummax()
-    contribution = weighted.sum(axis=0, skipna=True).sort_values(ascending=False)
+    weighted = _weighted_parts(subset_matrix, weights) * min(1.0, float(weights.sum()))
+    returns = weighted.sum(axis=1)
+    additive = any(c.get("return_kind") == "trade_sum" for c in subset_components)
+    cumulative, aggregation_mode = _aggregate_curve(returns, additive=additive)
+    drawdown = _drawdown(cumulative, aggregation_mode)
+    contribution = weighted.sum(axis=0).sort_values(ascending=False)
     positive_total = float(contribution[contribution > 0].sum()) if not contribution.empty else 0.0
     top_share = float(contribution.iloc[0] / positive_total) if positive_total > 0 and not contribution.empty else 0.0
     corr = subset_matrix.reindex(columns=weights.index).corr().fillna(0.0) if len(weights) > 1 else pd.DataFrame()
@@ -839,6 +861,7 @@ def _evaluate_search_basket(
     )
     return {
         "component_ids": component_ids,
+        "weights": weights.to_dict(),
         "robust_score": round(float(robust_score), 8),
         "summary": {
             "component_count": len(component_ids),
@@ -848,7 +871,7 @@ def _evaluate_search_basket(
             "train_net_return": round(train_total, 8),
             "validation_net_return": round(validation_total, 8),
             "validation_net_return_compounded": round(
-                float(_aggregate_curve(returns.iloc[split:])[0].iloc[-1]) if len(returns.iloc[split:]) else 0.0, 8
+                float(_aggregate_curve(returns.iloc[split:], additive=aggregation_mode == "additive")[0].iloc[-1]) if len(returns.iloc[split:]) else 0.0, 8
             ),
             "stressed_net_return": round(stressed_total, 8),
             "ex_best_net_return": round(ex_best, 8),

@@ -33,7 +33,13 @@ def run_transition_five_point_batch_001(
 ) -> dict[str, Any]:
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    preflight = validate_transition_five_point_batch_gate(spec_dir)
+    preflight = validate_transition_five_point_batch_gate(spec_dir, input_paths={
+        "snapshot_files": snapshot_files,
+        "active_only_trade_panel": active_only_trade_panel,
+        "active_only_robustness_decision": robustness_decision_path,
+        "delisted_listing_date_decision": delisted_decision_path,
+        "smallcap_price_file": smallcap_price_file,
+    })
     _write_json(output / "preflight_report.json", preflight)
     if preflight["status"] != "pass":
         decision = _blocked_decision("PRE_RUN_GATE_FAILED")

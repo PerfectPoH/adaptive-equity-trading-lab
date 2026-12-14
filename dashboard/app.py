@@ -289,14 +289,15 @@ def inject_theme() -> None:
           border-color: rgba(148,163,184,.35);
           color: var(--ink);
         }
-        .stButton > button[kind="primary"] {
+        .stButton > button[kind="primary"], [data-testid="stBaseButton-primary"] {
           background: linear-gradient(180deg, var(--accent-2), var(--accent));
           border-color: rgba(91,140,255,.65);
           color: #0a0e1a;
           font-weight: 700;
           box-shadow: var(--glow-accent);
         }
-        .stButton > button[kind="primary"]:hover {
+        [data-testid="stBaseButton-primary"] :is(p, span) { color: #0a0e1a; }
+        .stButton > button[kind="primary"]:hover, [data-testid="stBaseButton-primary"]:hover {
           background: linear-gradient(180deg, #8fb1ff, var(--accent-2));
           border-color: var(--accent-2);
         }
@@ -4130,7 +4131,7 @@ def render_active_section(section: str, payload: dict[str, object]) -> None:
 
 def main() -> None:
     inject_theme()
-    payload = load_dashboard_payload(Path("."))
+    payload = load_dashboard_payload(REPO_ROOT)
     if "active_section" not in st.session_state:
         st.session_state["active_section"] = "Mission Brief"
     # Rail is always visible - no collapsed/expanded dance.

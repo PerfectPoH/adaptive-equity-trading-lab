@@ -3,11 +3,11 @@ port = 8502
 headless = false
 
 [theme]
-base = "light"
-primaryColor = "#2f7d62"
-backgroundColor = "#f4f2ee"
-secondaryBackgroundColor = "#eceae2"
-textColor = "#3b3b3b"
+base = "dark"
+primaryColor = "#b9ed79"
+backgroundColor = "#0c0f13"
+secondaryBackgroundColor = "#171c23"
+textColor = "#eff3f6"
 font = "sans serif"
 
 [browser]

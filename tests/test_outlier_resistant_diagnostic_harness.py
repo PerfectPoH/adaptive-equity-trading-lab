@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 from src.experiments.outlier_resistant_diagnostic_harness import (
@@ -58,7 +59,7 @@ def test_diagnose_trade_log_detects_sign_flip(tmp_path: Path) -> None:
 
 
 def test_outlier_resistant_harness_real_artifact_passes_validation() -> None:
-    decision = run_outlier_resistant_diagnostic_harness()
+    decision = json.loads(Path("experiments/provider_aware_research/outlier_resistant_diagnostic_20260521/final_decision.json").read_bytes())
     report = validate_outlier_resistant_diagnostic_harness()
 
     assert decision["decision"] == "OUTLIER_DIAGNOSTIC_COMPLETE_NO_EXECUTION"
@@ -67,7 +68,6 @@ def test_outlier_resistant_harness_real_artifact_passes_validation() -> None:
 
 
 def test_outlier_resistant_harness_fails_if_backtest_marked_performed(tmp_path: Path) -> None:
-    run_outlier_resistant_diagnostic_harness()
     target = _copy_harness(tmp_path)
     manifest_path = target / "diagnostic_manifest.json"
     manifest_path.write_text(
@@ -82,7 +82,6 @@ def test_outlier_resistant_harness_fails_if_backtest_marked_performed(tmp_path: 
 
 
 def test_outlier_resistant_harness_fails_if_panel_not_ranked(tmp_path: Path) -> None:
-    run_outlier_resistant_diagnostic_harness()
     target = _copy_harness(tmp_path)
     panel_path = target / "diagnostic_panel.csv"
     rows = _read_rows(panel_path)
@@ -93,6 +92,22 @@ def test_outlier_resistant_harness_fails_if_panel_not_ranked(tmp_path: Path) -> 
 
     assert report["status"] == "fail"
     assert any(check["name"] == "scores_ranked_descending" and check["status"] == "fail" for check in report["checks"])
+
+
+def test_harness_can_rebuild_from_local_logs_without_touching_archive(tmp_path, monkeypatch):
+    from src.experiments import outlier_resistant_diagnostic_harness as harness
+
+    monkeypatch.chdir(tmp_path)
+    blocked = run_outlier_resistant_diagnostic_harness()
+    assert blocked["decision"] == "MISSING_TRADE_LOGS"
+    assert not harness.ARTIFACT_DIR.exists()
+    for i, row in enumerate(harness.DEFAULT_PANEL):
+        path = Path(row["path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_trade_log(path, [2.0 + i, -1.0, 3.0, -0.75] * 10)
+    decision = run_outlier_resistant_diagnostic_harness()
+    assert decision["decision"] == "OUTLIER_DIAGNOSTIC_COMPLETE_NO_EXECUTION"
+    assert validate_outlier_resistant_diagnostic_harness()["status"] == "pass"
 
 
 def _write_trade_log(path: Path, pnls: list[float]) -> None:

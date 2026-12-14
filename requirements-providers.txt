@@ -1,0 +1,5 @@
+# Optional clients for the separate, access-controlled provider workflows.
+-r requirements.txt
+yfinance>=0.2.66
+databento>=0.78.0
+norgatedata>=1.0.74; sys_platform == "win32"

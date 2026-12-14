@@ -460,6 +460,17 @@ def test_workbench_signature_and_preview_change_when_strategy_changes() -> None:
     assert second_preview["strategy_name"] == "Version two"
 
 
+def _with_warmup(frame: pd.DataFrame) -> pd.DataFrame:
+    """Supply enough trailing history to make the momentum signal observable."""
+    frames = [frame]
+    for _, group in frame.groupby("symbol"):
+        first = group.iloc[0]
+        warmup = pd.DataFrame([first.copy() for _ in range(22)])
+        warmup["date"] = pd.bdate_range(end="2025-12-31", periods=22).strftime("%Y-%m-%d")
+        frames.append(warmup)
+    return pd.concat(frames, ignore_index=True)
+
+
 def test_workbench_dry_run_uses_local_prices_and_returns_trade_artifacts(tmp_path: Path) -> None:
     prices = tmp_path / "prices.csv"
     pd.DataFrame(
@@ -474,6 +485,7 @@ def test_workbench_dry_run_uses_local_prices_and_returns_trade_artifacts(tmp_pat
             {"symbol": "BBB", "date": "2026-01-06", "open": 19.5, "high": 20.0, "low": 19.4, "close": 19.8, "volume": 1100},
         ]
     ).to_csv(prices, index=False)
+    _with_warmup(pd.read_csv(prices)).to_csv(prices, index=False)
     manifest = build_workbench_manifest(
         name="Real local runner",
         template="Momentum",
@@ -524,7 +536,7 @@ def test_workbench_universe_routes_to_distinct_price_scopes(tmp_path: Path) -> N
                     "volume": 1000 + offset,
                 }
             )
-    pd.DataFrame(rows).to_csv(prices, index=False)
+    _with_warmup(pd.DataFrame(rows)).to_csv(prices, index=False)
     large = build_workbench_manifest(
         name="Large scope",
         template="Momentum",
@@ -554,7 +566,27 @@ def test_workbench_universe_routes_to_distinct_price_scopes(tmp_path: Path) -> N
     assert small_preview["data_scope_preview"]["selected_symbols"] == ["AEHR", "ARRY"]
 
 
-def test_workbench_default_largecap_scope_uses_expanded_local_artifact() -> None:
+def _expanded_panel(tmp_path: Path, monkeypatch) -> None:
+    from dashboard import lab_dashboard_data as lab
+
+    import numpy as np
+
+    # The optional large-cap price panel is private. Simulate only its schema.
+    rng = np.random.default_rng(42)
+    dates = pd.bdate_range("2020-01-02", periods=700)
+    symbols = ["AAPL", "AMD", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ", "SPY", "TSLA"]
+    rows = []
+    for offset, symbol in enumerate(symbols):
+        closes = (80 + offset) * np.cumprod(1 + rng.normal(0.0001, 0.01, len(dates)))
+        for day, close in zip(dates, closes):
+            rows.append({"symbol": symbol, "date": day.date().isoformat(), "close": close, "volume": 1500})
+    file = tmp_path / "signals.csv"
+    pd.DataFrame(rows).to_csv(file, index=False)
+    monkeypatch.setattr(lab, "LARGECAP_PRICE_FILE", file)
+
+
+def test_workbench_default_largecap_scope_uses_expanded_local_artifact(tmp_path, monkeypatch) -> None:
+    _expanded_panel(tmp_path, monkeypatch)
     manifest = build_workbench_manifest(
         name="Expanded large local",
         template="Momentum",
@@ -573,7 +605,8 @@ def test_workbench_default_largecap_scope_uses_expanded_local_artifact() -> None
     assert preview["robustness_panel"]["outlier_dependency_gate"]["value"]["mode"] in {"ex_top_decile", "ex_top3"}
 
 
-def test_workbench_expanded_local_research_scope_combines_local_panels() -> None:
+def test_workbench_expanded_local_research_scope_combines_local_panels(tmp_path, monkeypatch) -> None:
+    _expanded_panel(tmp_path, monkeypatch)
     manifest = build_workbench_manifest(
         name="Expanded all local",
         template="Momentum",
@@ -1357,6 +1390,12 @@ def test_manual_partial_bundle_never_claims_provider_entitlement() -> None:
 
 
 def test_portfolio_preview_can_include_factory_generated_components(tmp_path: Path) -> None:
+    from dashboard.lab_dashboard_data import PRICE_FILE
+
+    assert not build_strategy_factory_components(root=tmp_path, max_variants=12)
+    target = tmp_path / PRICE_FILE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(PRICE_FILE.read_bytes())
     preview = build_portfolio_lab_preview(root=tmp_path, include_factory_generated=True, factory_variant_limit=12)
 
     assert preview["summary"]["component_count"] >= 3
@@ -1563,6 +1602,8 @@ def test_workbench_trade_annotation_story_marks_entry_exit_and_risk_box(tmp_path
                 "volume": 1000 + offset * 20,
             }
         )
+    # An acceleration on the previous bar qualifies the first entry.
+    rows[6].update(close=11.6, high=11.8)
     pd.DataFrame(rows).to_csv(prices, index=False)
     manifest = build_workbench_manifest(
         name="Annotated trade",

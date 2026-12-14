@@ -46,7 +46,7 @@ def test_validate_transform_file_outputs_no_forbidden_performance_fields(tmp_pat
     assert row["ema_span"] == 20
 
 
-def test_dollarbar_transform_validation_real_artifact_passes_validation() -> None:
+def test_dollarbar_transform_validation_real_artifact_passes_validation(archive_workspace) -> None:
     decision = run_dollarbar_transform_validation()
     report = validate_dollarbar_transform_validation()
 
@@ -55,7 +55,7 @@ def test_dollarbar_transform_validation_real_artifact_passes_validation() -> Non
     assert report["status"] == "pass"
 
 
-def test_dollarbar_transform_validation_fails_if_forbidden_column_appears(tmp_path: Path) -> None:
+def test_dollarbar_transform_validation_fails_if_forbidden_column_appears(tmp_path: Path, archive_workspace) -> None:
     run_dollarbar_transform_validation()
     target = _copy_validation(tmp_path)
     panel_path = target / "transform_validation_panel.csv"
@@ -69,7 +69,7 @@ def test_dollarbar_transform_validation_fails_if_forbidden_column_appears(tmp_pa
     assert any(check["name"] == "forbidden_output_columns_absent" and check["status"] == "fail" for check in report["checks"])
 
 
-def test_dollarbar_transform_validation_fails_if_manifest_records_backtest(tmp_path: Path) -> None:
+def test_dollarbar_transform_validation_fails_if_manifest_records_backtest(tmp_path: Path, archive_workspace) -> None:
     run_dollarbar_transform_validation()
     target = _copy_validation(tmp_path)
     manifest_path = target / "validation_manifest.json"

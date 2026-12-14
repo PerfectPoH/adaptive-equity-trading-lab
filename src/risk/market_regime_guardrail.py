@@ -27,10 +27,10 @@ def add_market_regime_guardrail_columns(
     data["market_regime_trade_allowed"] = data["market_regime_block_reason"].eq("").astype(object)
 
     if "signal" in data.columns:
-        data["signal_before_market_regime_guardrail"] = data["signal"].fillna(False).astype(bool).astype(object)
+        data["signal_before_market_regime_guardrail"] = data["signal"].astype("boolean").fillna(False).astype(bool).astype(object)
         data["signal"] = (
-            data["signal_before_market_regime_guardrail"].fillna(False).astype(bool)
-            & data["market_regime_trade_allowed"].fillna(False).astype(bool)
+            data["signal_before_market_regime_guardrail"].astype("boolean").fillna(False).astype(bool)
+            & data["market_regime_trade_allowed"].astype("boolean").fillna(False).astype(bool)
         ).astype(object)
     else:
         data["signal_before_market_regime_guardrail"] = pd.Series(False, index=data.index, dtype=object)

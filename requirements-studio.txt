@@ -1,0 +1,5 @@
+# Interactive dashboard and the offline HTML exporter. Python 3.12 tested.
+numpy>=1.26,<2.4
+pandas>=2.2,<3
+streamlit>=1.68,<2
+plotly>=5.20,<7

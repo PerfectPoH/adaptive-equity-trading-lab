@@ -152,7 +152,7 @@ def _candidate_date_count(candidate_export: pd.DataFrame) -> int:
 def _operational_mask(candidate_export: pd.DataFrame) -> pd.Series:
     if "operational_candidate" not in candidate_export.columns:
         return pd.Series(False, index=candidate_export.index)
-    return candidate_export["operational_candidate"].fillna(False).astype(bool)
+    return candidate_export["operational_candidate"].astype("boolean").fillna(False).astype(bool)
 
 
 def _numeric_sum(frame: pd.DataFrame, column: str) -> float:

@@ -14,7 +14,7 @@ def test_build_sue_provider_candidates_contains_no_return_proxy() -> None:
     assert any("Intrinio Zacks" in candidate["provider"] for candidate in candidates)
 
 
-def test_pead_sue_provider_gate_blocks_without_validated_entitlement() -> None:
+def test_pead_sue_provider_gate_blocks_without_validated_entitlement(archive_workspace) -> None:
     decision = run_pead_sue_provider_gate()
     report = validate_pead_sue_provider_gate()
 
@@ -23,7 +23,7 @@ def test_pead_sue_provider_gate_blocks_without_validated_entitlement() -> None:
     assert report["status"] == "pass"
 
 
-def test_pead_sue_provider_gate_fails_if_candidate_is_marked_available(tmp_path: Path) -> None:
+def test_pead_sue_provider_gate_fails_if_candidate_is_marked_available(tmp_path: Path, archive_workspace) -> None:
     run_pead_sue_provider_gate()
     source = Path("experiments/provider_aware_research/pead_sue_provider_gate_20260521")
     target = tmp_path / "gate"

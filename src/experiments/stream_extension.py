@@ -2,7 +2,7 @@
 
 Architettura post-audit (round 3, 2026-06-11):
 
-  ENTRY LEDGER persistente (`experiments/replica_ledger/ledger.json`):
+  ENTRY LEDGER persistente (`experiments/replica_ledger/ledger_r2.json`):
     - alla prima rilevazione un'entry viene PERSISTITA (data, simbolo, prezzo);
     - i run successivi maturano SOLO le uscite dal ledger, mai rigenerano
       entry passate (immune al re-aggiustamento yfinance dell'intera storia);
@@ -31,7 +31,7 @@ import pandas as pd
 
 FREEZE_DATE = pd.Timestamp("2026-05-08")
 PANEL_DIR = Path("data/snapshots/replica_panel")
-LEDGER_PATH = Path("experiments/replica_ledger/ledger.json")
+LEDGER_PATH = Path("experiments/replica_ledger/ledger_r2.json")
 QUANTILE_WINDOW = 252
 STALE_DAYS = 7
 DELISTED_MARKER = re.compile(r"-\d{6}$")
@@ -125,7 +125,8 @@ def _download_with_retry(symbol: str, *, attempts: int = 3, pause_seconds: float
 
 
 def refresh_panel(
-    symbols: set[str], *, panel_dir: Path = PANEL_DIR, max_age_days: int = 1
+    symbols: set[str], *, panel_dir: Path = PANEL_DIR, max_age_days: int = 1,
+    audit: dict[str, Any] | None = None,
 ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """Scarica/riusa i pannelli. Status in {"ok", "stale", "no_data"}.
 
@@ -138,6 +139,8 @@ def refresh_panel(
 
     import time
 
+    if audit is not None:
+        audit["provider_query_performed"] = False
     panel_dir.mkdir(parents=True, exist_ok=True)
     panels: dict[str, pd.DataFrame] = {}
     status: dict[str, str] = {}
@@ -151,6 +154,8 @@ def refresh_panel(
         if fresh:
             frame = pd.read_csv(path, parse_dates=["Date"]).set_index("Date")
         else:
+            if audit is not None:
+                audit["provider_query_performed"] = True
             frame = _download_with_retry(symbol)
             time.sleep(0.4)
             if frame.empty:
@@ -181,7 +186,7 @@ def refresh_panel(
 def detect_entries(panel: pd.DataFrame, recipe: Recipe, *, freeze: pd.Timestamp = FREEZE_DATE) -> list[dict[str, Any]]:
     """Entry candidate post-freeze (data, prezzo al close). Nessuna maturazione qui."""
 
-    signal = CAUSAL_SIGNALS[recipe.template](panel)
+    signal = CAUSAL_SIGNALS[recipe.template](panel).shift(1, fill_value=False)
     step = max(5, recipe.holding // 2)
     entries: list[dict[str, Any]] = []
     last_pos = -10**9
@@ -208,7 +213,9 @@ def load_ledger(path: Path = LEDGER_PATH) -> dict[str, list[dict[str, Any]]]:
 
 def save_ledger(ledger: dict[str, list[dict[str, Any]]], path: Path = LEDGER_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(ledger, indent=1, sort_keys=True), encoding="utf-8")
+    staging = path.with_suffix(".tmp")
+    staging.write_text(json.dumps(ledger, indent=1, sort_keys=True, allow_nan=False), encoding="utf-8")
+    staging.replace(path)
 
 
 def _mature_entry(
@@ -233,6 +240,7 @@ def _mature_entry(
             # seconda conferma consecutiva: perdita totale realizzata
             entry["status"] = "closed"
             entry["exit_reason"] = "symbol_vanished_total_loss"
+            entry["exit_date"] = str(pd.Timestamp.now(tz="UTC").date())
             entry["net_return"] = round(-1.0 - cost, 6)
         else:
             entry["suspect_vanished"] = True  # quarantena: resta open
@@ -242,12 +250,7 @@ def _mature_entry(
     entry_ts = pd.Timestamp(entry["entry_date"])
     anchor = int(dates.searchsorted(entry_ts))
     if anchor >= len(dates):
-        # entry oltre l'ultimo dato disponibile
-        if symbol_status == "stale":
-            last_close = float(panel["Close"].iloc[-1])
-            entry["status"] = "closed"
-            entry["exit_reason"] = "delisted_last_close"
-            entry["net_return"] = round((last_close / entry_price - 1.0) - cost, 6)
+        # Never settle against a price recorded before this entry.
         return
     if pd.Timestamp(dates[anchor]).date() != entry_ts.date():
         entry["data_revision"] = True  # la data esatta non esiste piu': revisione fonte
@@ -256,11 +259,13 @@ def _mature_entry(
         exit_price = float(panel["Close"].iloc[exit_pos])
         entry["status"] = "closed"
         entry["exit_reason"] = "holding_timeout"
+        entry["exit_date"] = str(pd.Timestamp(dates[exit_pos]).date())
         entry["net_return"] = round((exit_price / entry_price - 1.0) - cost, 6)
     elif symbol_status == "stale":
         last_close = float(panel["Close"].iloc[-1])
         entry["status"] = "closed"
         entry["exit_reason"] = "delisted_last_close"
+        entry["exit_date"] = str(pd.Timestamp(dates[-1]).date())
         entry["net_return"] = round((last_close / entry_price - 1.0) - cost, 6)
     # altrimenti resta open: maturera' in una replica futura
 
@@ -302,6 +307,7 @@ def extend_components(
         component_id = str(component.get("component_id"))
         rows = ledger.setdefault(component_id, [])
         known = {(r["symbol"], r["entry_date"]) for r in rows}
+        todays = set()
         cost = recipe.cost_bps / 10_000.0
 
         # 1) nuove entry: solo simboli con panel ok/stale, mai gia' nel ledger
@@ -311,6 +317,7 @@ def extend_components(
                 continue
             for candidate in detect_entries(panel, recipe, freeze=freeze):
                 key = (symbol, candidate["entry_date"])
+                todays.add(key)
                 if key in known:
                     continue
                 rows.append(
@@ -325,12 +332,6 @@ def extend_components(
                 known.add(key)
 
         # 1b) warning revisione dati: entry open del ledger non piu' confermate oggi
-        todays = {
-            (symbol, c["entry_date"])
-            for symbol in recipe.symbols
-            if symbol in panels
-            for c in detect_entries(panels[symbol], recipe, freeze=freeze)
-        }
         for row in rows:
             if row["status"] == "open" and (row["symbol"], row["entry_date"]) not in todays and not row.get("data_revision"):
                 row["data_revision"] = True
@@ -348,13 +349,15 @@ def extend_components(
                 coverage["suspect_vanished_quarantine"] += 1
 
         closed = [r for r in rows if r["status"] == "closed"]
+        if any(not r.get("exit_date") for r in closed):
+            raise ValueError("R2 requires exit dates. Keep the legacy ledger separate.")
         still_open = [r for r in rows if r["status"] == "open"]
 
         base_series = _component_return_series(component)
         base_rows = [{"period": str(p), "net_return": float(v)} for p, v in base_series.items()]
         clone = dict(component)
         clone["inline_returns"] = base_rows + sorted(
-            ({"period": r["entry_date"], "net_return": float(r["net_return"])} for r in closed),
+            ({"period": r["exit_date"], "net_return": float(r["net_return"])} for r in closed),
             key=lambda r: r["period"],
         )
         clone["trade_list_path"] = ""

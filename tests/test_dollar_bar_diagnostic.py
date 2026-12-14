@@ -51,7 +51,7 @@ def test_diagnose_bars_file_outputs_diagnostic_only_verdict(tmp_path: Path) -> N
     assert "PROMOTION" not in row["diagnostic_verdict"]
 
 
-def test_dollar_bar_diagnostic_real_artifact_passes_validation() -> None:
+def test_dollar_bar_diagnostic_real_artifact_passes_validation(archive_workspace) -> None:
     decision = run_dollar_bar_diagnostic()
     report = validate_dollar_bar_diagnostic()
 
@@ -60,7 +60,7 @@ def test_dollar_bar_diagnostic_real_artifact_passes_validation() -> None:
     assert report["status"] == "pass"
 
 
-def test_dollar_bar_diagnostic_fails_if_backtest_marked_performed(tmp_path: Path) -> None:
+def test_dollar_bar_diagnostic_fails_if_backtest_marked_performed(tmp_path: Path, archive_workspace) -> None:
     run_dollar_bar_diagnostic()
     target = _copy_diag(tmp_path)
     manifest_path = target / "diagnostic_manifest.json"
@@ -74,7 +74,7 @@ def test_dollar_bar_diagnostic_fails_if_backtest_marked_performed(tmp_path: Path
     assert any(check["name"] == "manifest_no_execution" and check["status"] == "fail" for check in report["checks"])
 
 
-def test_dollar_bar_diagnostic_fails_if_bucket_selection_from_pnl_allowed(tmp_path: Path) -> None:
+def test_dollar_bar_diagnostic_fails_if_bucket_selection_from_pnl_allowed(tmp_path: Path, archive_workspace) -> None:
     run_dollar_bar_diagnostic()
     target = _copy_diag(tmp_path)
     blocked_path = target / "blocked_actions.csv"

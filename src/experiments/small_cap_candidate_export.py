@@ -89,7 +89,7 @@ def build_small_cap_candidate_export(
             export[column] = pd.NA
     export = export[EXPORT_COLUMNS]
     if operational_only:
-        export = export[export["operational_candidate"].fillna(False).astype(bool)].copy()
+        export = export[export["operational_candidate"].astype("boolean").fillna(False).astype(bool)].copy()
     for column in (
         "operational_candidate",
         "passes_universe_filter",
@@ -98,7 +98,7 @@ def build_small_cap_candidate_export(
         "small_cap_execution_valid",
     ):
         if column in export.columns:
-            export[column] = export[column].fillna(False).astype(bool).astype(object)
+            export[column] = export[column].astype("boolean").fillna(False).astype(bool).astype(object)
     return export.reset_index(drop=True)
 
 
@@ -131,7 +131,7 @@ def _build_symbol_export_row(
 
     candidate_index = _candidate_index(prepared, as_of)
     scanned = add_small_cap_swing_scanner_columns(prepared, config=config.scanner)
-    scanned["signal"] = scanned["small_cap_scanner_pass"].fillna(False).astype(bool)
+    scanned["signal"] = scanned["small_cap_scanner_pass"].astype("boolean").fillna(False).astype(bool)
     guarded = add_market_regime_guardrail_columns(scanned, config=config.regime)
     executed = add_small_cap_execution_columns(guarded, equity=config.equity, config=config.execution)
     latest = executed.loc[candidate_index]
