@@ -59,7 +59,7 @@ def build_features(
     data = frame.copy().sort_index()
 
     data["return_1d"] = data["Close"].pct_change()
-    data["rolling_return_5d"] = data["Close"].pct_change(5)
+    data["rolling_return_5d"] = data["Close"].pct_change(5, fill_method=None)
     data["rolling_return_10d"] = data["Close"].pct_change(10)
     data["rolling_return_20d"] = data["Close"].pct_change(20)
     data["rsi_14"] = rsi(data["Close"], 14)
@@ -70,8 +70,8 @@ def build_features(
     data["ema_50"] = ema_50
     data["ema_20_ratio"] = (data["Close"] / ema_20) - 1
     data["ema_50_ratio"] = (data["Close"] / ema_50) - 1
-    data["ema_20_slope_5d"] = ema_20.pct_change(5)
-    data["ema_50_slope_5d"] = ema_50.pct_change(5)
+    data["ema_20_slope_5d"] = ema_20.pct_change(5, fill_method=None)
+    data["ema_50_slope_5d"] = ema_50.pct_change(5, fill_method=None)
 
     data["macd"] = macd(data["Close"])
     data["atr"] = atr(data["High"], data["Low"], data["Close"], 14)
@@ -95,7 +95,7 @@ def build_features(
         spy_ema_50 = ema(spy["Close"], 50)
         spy_trend = (spy["Close"] > spy_ema_50).rename("spy_trend_positive")
         data["spy_trend_positive"] = spy_trend.reindex(data.index).ffill().fillna(False)
-        data["spy_return_5d"] = spy["Close"].pct_change(5).reindex(data.index).ffill()
+        data["spy_return_5d"] = spy["Close"].pct_change(5, fill_method=None).reindex(data.index).ffill()
         data["spy_ema_50_ratio"] = ((spy["Close"] / spy_ema_50) - 1).reindex(data.index).ffill()
         data["spy_rolling_volatility_20d"] = rolling_volatility(spy["Close"], 20).reindex(data.index).ffill()
     else:
