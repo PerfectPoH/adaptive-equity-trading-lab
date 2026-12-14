@@ -67,7 +67,12 @@ def test_run_candidate_015_honors_no_query_gate_and_writes_artifacts(tmp_path: P
     output_dir = tmp_path / "out"
     _gate(gate_dir)
 
-    result = run_candidate_015_data_mesh_provider_scan(gate_dir=gate_dir, output_dir=output_dir)
+    note = tmp_path / "vault" / "note.md"
+    result = run_candidate_015_data_mesh_provider_scan(
+        gate_dir=gate_dir, output_dir=output_dir, vault_note_path=note,
+    )
+
+    assert note.is_file()
 
     assert result["provider_query_performed"] is False
     assert result["backtest_performed"] is False

@@ -4,6 +4,7 @@ import csv
 from pathlib import Path
 
 from src.experiments.alpha_candidate_factory import (
+    ARTIFACT_DIR,
     build_alpha_candidates,
     rank_candidates,
     run_alpha_candidate_factory,
@@ -30,7 +31,8 @@ def test_alpha_candidate_ranking_is_descending_by_priority_score() -> None:
     assert ranked[0]["decision"] == "best_diagnostic_probe"
 
 
-def test_alpha_candidate_factory_real_artifact_passes_validation() -> None:
+def test_alpha_candidate_factory_real_artifact_passes_validation(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     decision = run_alpha_candidate_factory()
     report = validate_alpha_candidate_factory()
 
@@ -39,9 +41,10 @@ def test_alpha_candidate_factory_real_artifact_passes_validation() -> None:
     assert report["status"] == "pass"
 
 
-def test_alpha_candidate_factory_fails_if_candidate_is_marked_executable(tmp_path: Path) -> None:
+def test_alpha_candidate_factory_fails_if_candidate_is_marked_executable(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     run_alpha_candidate_factory()
-    target = _copy_factory(tmp_path)
+    target = tmp_path / ARTIFACT_DIR
     candidates_path = target / "alpha_candidates.csv"
     rows = _read_rows(candidates_path)
     rows[0]["decision"] = "run_backtest"
@@ -53,9 +56,10 @@ def test_alpha_candidate_factory_fails_if_candidate_is_marked_executable(tmp_pat
     assert any(check["name"] == "no_forbidden_candidate_decisions" and check["status"] == "fail" for check in report["checks"])
 
 
-def test_alpha_candidate_factory_fails_if_not_ranked(tmp_path: Path) -> None:
+def test_alpha_candidate_factory_fails_if_not_ranked(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     run_alpha_candidate_factory()
-    target = _copy_factory(tmp_path)
+    target = tmp_path / ARTIFACT_DIR
     candidates_path = target / "alpha_candidates.csv"
     rows = _read_rows(candidates_path)
     rows[0]["priority_score"], rows[-1]["priority_score"] = rows[-1]["priority_score"], rows[0]["priority_score"]
@@ -65,15 +69,6 @@ def test_alpha_candidate_factory_fails_if_not_ranked(tmp_path: Path) -> None:
 
     assert report["status"] == "fail"
     assert any(check["name"] == "ranked_descending" and check["status"] == "fail" for check in report["checks"])
-
-
-def _copy_factory(tmp_path: Path) -> Path:
-    source = Path("experiments/provider_aware_research/alpha_candidate_factory_20260521")
-    target = tmp_path / "factory"
-    target.mkdir()
-    for item in source.iterdir():
-        target.joinpath(item.name).write_text(item.read_text(encoding="utf-8"), encoding="utf-8")
-    return target
 
 
 def _read_rows(path: Path) -> list[dict[str, str]]:
