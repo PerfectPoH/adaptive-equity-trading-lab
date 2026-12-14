@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from dataclasses import dataclass
@@ -11,8 +12,8 @@ import pandas as pd
 
 from src.experiments.workbench_portfolio_engine import (
     _active_period_mean,
-    _aggregate_curve,
-    _compound_cumulative_returns,
+    _drawdown,
+    _shared_curves,
     build_component_return_matrix,
     load_workbench_portfolio_components,
     persist_portfolio_diagnostic,
@@ -337,13 +338,52 @@ def build_factory_data_eligibility_report() -> dict[str, Any]:
 def load_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    # A legacy PowerShell export is UTF-16. The bytes API detects its BOM.
+    return json.loads(path.read_bytes(), parse_constant=lambda _: None)
+
+
+_RULE_HEADERS = {
+    ("decision_item", "rule"),
+    ("decision_item", "status", "rule"),
+    ("evidence_id", "required_for_gate_pass", "why_required"),
+    ("scope_item", "status", "limit", "notes"),
+    ("action", "reason"),
+}
+
+
+def _archived_notes(path: Path) -> pd.DataFrame | None:
+    """Recover unquoted commas exclusively in a final free-text field.
+
+    These older governance sheets use identifiers in all preceding fields.
+    Preserve the archive bytes and never guess a numeric or price schema.
+    """
+    if path.name not in {"decision_rule.csv", "required_evidence.csv", "run_scope.csv", "blocked_actions.csv"}:
+        return None
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        header = next(reader, [])
+        if tuple(header) not in _RULE_HEADERS:
+            return None
+        rows = []
+        for row in reader:
+            if not row:
+                continue
+            if len(row) < len(header):
+                raise ValueError(f"Incomplete row {reader.line_num} in {path.name}")
+            rows.append(row[:len(header)-1] + [",".join(row[len(header)-1:])])
+    return pd.DataFrame(rows, columns=header)
 
 
 def load_csv(path: Path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
-    return pd.read_csv(path, low_memory=False)
+    notes = _archived_notes(path)
+    if notes is not None:
+        return notes
+    try:
+        return pd.read_csv(path, low_memory=False)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
 
 
 def load_dashboard_payload(root: Path = Path(".")) -> dict[str, Any]:
@@ -756,12 +796,12 @@ def build_regime_aware_portfolio_component_set(
     """Filter portfolio components through the diagnostic regime router."""
 
     matrix = strategy_router.get("matrix", pd.DataFrame()) if isinstance(strategy_router, dict) else pd.DataFrame()
-    if not isinstance(matrix, pd.DataFrame) or matrix.empty:
+    if not isinstance(matrix, pd.DataFrame) or matrix.empty or not {"regime_label", "strategy_family", "posture"}.issubset(matrix):
         return {
             "status": "REGIME_AWARE_COMPONENT_FILTER_UNAVAILABLE",
             "active_regime": active_regime,
-            "allowed_components": list(components),
-            "blocked_components": [],
+            "allowed_components": [],
+            "blocked_components": list(components),
             "contract_rows": [],
             "promotion_allowed": False,
             "provider_query_performed": False,
@@ -876,7 +916,7 @@ def build_regime_switching_portfolio_diagnostic(
         active_total = sum(multiplier for _, multiplier in alive_weighted)
         if active_total > 0:
             period_return = sum(
-                float(return_matrix.loc[period, component_id]) * (multiplier / active_total)
+                float(return_matrix.loc[period, component_id]) * (multiplier / len(alive_weighted))
                 for component_id, multiplier in alive_weighted
             )
         else:
@@ -896,19 +936,13 @@ def build_regime_switching_portfolio_diagnostic(
             }
         )
     dynamic = pd.Series(dynamic_returns, index=return_matrix.index, dtype=float)
-    # Aggregazione onesta: compounded solo se gli stream sono rendimenti
-    # frazionari plausibili; additive (unita' proxy) altrimenti. La modalita'
-    # e' decisa sull'unione dei due path cosi' il confronto resta omogeneo.
-    joint = pd.concat([dynamic, static_returns]) if not dynamic.empty or not static_returns.empty else dynamic
-    _, aggregation_mode = _aggregate_curve(joint)
-    if aggregation_mode == "compounded":
-        dynamic_cumulative = _compound_cumulative_returns(dynamic)
-        static_cumulative = _compound_cumulative_returns(static_returns)
-    else:
-        dynamic_cumulative = dynamic.fillna(0.0).cumsum()
-        static_cumulative = static_returns.fillna(0.0).cumsum()
-    dynamic_drawdown = dynamic_cumulative - dynamic_cumulative.cummax()
-    static_drawdown = static_cumulative - static_cumulative.cummax()
+    paths, aggregation_mode = _shared_curves(
+        pd.DataFrame({"dynamic": dynamic, "static": static_returns}),
+        additive=any(c.get("return_kind") == "trade_sum" for c in components),
+    )
+    dynamic_cumulative, static_cumulative = paths["dynamic"], paths["static"]
+    dynamic_drawdown = _drawdown(dynamic_cumulative, aggregation_mode)
+    static_drawdown = _drawdown(static_cumulative, aggregation_mode)
     for row in dynamic_curve:
         period = row["period"]
         row["cumulative_net_return"] = round(float(dynamic_cumulative.loc[period]), 8)
@@ -961,49 +995,15 @@ def build_regime_switching_portfolio_diagnostic(
 
 
 def _regime_label_by_period(periods: pd.Index, regime_map: pd.DataFrame) -> dict[str, str]:
-    if regime_map.empty or not {"date", "regime_label"}.issubset(regime_map.columns):
-        return {str(period): "RANGE_NORMAL" for period in periods}
-    frame = regime_map.copy()
-    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
-    frame = frame.dropna(subset=["date", "regime_label"])
-    if frame.empty:
-        return {str(period): "RANGE_NORMAL" for period in periods}
-    majority_by_date = (
-        frame.groupby(["date", "regime_label"], as_index=False)
-        .size()
-        .sort_values(["date", "size", "regime_label"], ascending=[True, False, True])
-        .drop_duplicates("date")
-        .sort_values("date")
-    )
-    date_labels = [(row["date"], str(row["regime_label"])) for _, row in majority_by_date.iterrows()]
-    mapping: dict[str, str] = {}
-    for period in periods:
-        parsed = pd.to_datetime(str(period), errors="coerce")
-        if pd.isna(parsed):
-            mapping[str(period)] = date_labels[-1][1]
-            continue
-        eligible = [label for date, label in date_labels if date <= parsed]
-        mapping[str(period)] = eligible[-1] if eligible else date_labels[0][1]
-    return mapping
+    from src.experiments.regime_portfolio_studio import regime_label_by_period
+
+    return regime_label_by_period(periods, regime_map)
 
 
 def _portfolio_component_strategy_family(component: dict[str, Any]) -> str:
-    template = str(component.get("template", "")).lower()
-    strategy_name = str(component.get("strategy_name", "")).lower()
-    haystack = f"{template} {strategy_name}"
-    if "regime" in haystack:
-        return "Regime Risk Engine"
-    if "dollar" in haystack:
-        return "Dollar-Bar Microstructure"
-    if "orb" in haystack or "9:30" in haystack or "opening range" in haystack:
-        return "9:30 AM ORB"
-    if any(token in haystack for token in ("catalyst", "pead", "form 4", "pdufa", "13d", "sec", "insider")):
-        return "Event Catalyst"
-    if any(token in haystack for token in ("mean reversion", "reversion", "gaprev", "lowvol")):
-        return "Mean Reversion"
-    if any(token in haystack for token in ("momentum", "xmom")):
-        return "Momentum"
-    return "Mean Reversion"
+    from src.experiments.regime_portfolio_studio import component_strategy_family
+
+    return component_strategy_family(component)
 
 
 def _regime_weight_multiplier(posture: str) -> float:
@@ -1363,6 +1363,7 @@ def build_workbench_pre_run_gate(manifest: dict[str, Any], validation_rows: pd.D
 
 def workbench_manifest_signature(manifest: dict[str, Any]) -> str:
     signature_fields = {
+        "simulation_version": "trailing-close-r2",
         "strategy_name": manifest.get("strategy_name"),
         "template": manifest.get("template"),
         "universe": manifest.get("universe"),
@@ -1392,10 +1393,18 @@ def _validation_summary(validation_rows: pd.DataFrame) -> dict[str, int]:
     }
 
 
-def build_controlled_backtest_preview(manifest: dict[str, Any], validation_rows: pd.DataFrame, *, price_file: str | Path = PRICE_FILE) -> dict[str, Any]:
+def build_controlled_backtest_preview(
+    manifest: dict[str, Any],
+    validation_rows: pd.DataFrame,
+    *,
+    price_file: str | Path = PRICE_FILE,
+    _panel: pd.DataFrame | None = None,
+    _trade_cache: dict | None = None,
+) -> dict[str, Any]:
     manifest_signature = workbench_manifest_signature(manifest)
     validation_summary = _validation_summary(validation_rows)
-    data_scope_preview = build_workbench_data_scope_preview(manifest, price_file=price_file)
+    panel = _load_workbench_price_panel(manifest, price_file=price_file) if _panel is None else _panel
+    data_scope_preview = build_workbench_data_scope_preview(manifest, price_file=price_file, _panel=panel)
     base_report = {
         "manifest_signature": manifest_signature,
         "strategy_name": manifest["strategy_name"],
@@ -1425,7 +1434,20 @@ def build_controlled_backtest_preview(manifest: dict[str, Any], validation_rows:
             "next_actions": ["Resolve BLOCK checks", "Re-run the controlled dry-run on the updated manifest"],
             "dry_run_rows": validation_rows.to_dict("records"),
         }
-    local_trades, local_summary = _build_local_workbench_trades(manifest, price_file=price_file)
+    # Only the cost changes across fee tiers for a factory recipe. Reuse
+    # entries/exits for the duration of this call's factory, never across roots.
+    cache_key = (manifest["universe"], manifest["template"], int(manifest["holding_period_days"]))
+    if _trade_cache is not None and cache_key in _trade_cache:
+        gross_trades, local_summary = _trade_cache[cache_key]
+        fee = round(int(manifest["cost_bps"]) / 10_000, 6)
+        local_trades = [
+            {**trade, "cost_return": fee, "net_return": round(trade["gross_return"] - fee, 6)}
+            for trade in gross_trades
+        ]
+    else:
+        local_trades, local_summary = _build_local_workbench_trades(manifest, price_file=price_file, _panel=panel)
+        if _trade_cache is not None:
+            _trade_cache[cache_key] = (local_trades, local_summary)
     if not local_trades:
         return {
             **base_report,
@@ -1867,8 +1889,10 @@ def build_workbench_comparison_table(cards: list[dict[str, Any]]) -> pd.DataFram
     return pd.DataFrame(rows).sort_values(["net_return_percent", "simulated_trades"], ascending=[False, False]).reset_index(drop=True)
 
 
-def build_workbench_data_scope_preview(manifest: dict[str, Any], *, price_file: str | Path = PRICE_FILE) -> dict[str, Any]:
-    prices = _load_workbench_price_panel(manifest, price_file=price_file)
+def build_workbench_data_scope_preview(
+    manifest: dict[str, Any], *, price_file: str | Path = PRICE_FILE, _panel: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    prices = _load_workbench_price_panel(manifest, price_file=price_file) if _panel is None else _panel
     configured_symbols = _configured_symbols_for_universe(str(manifest.get("universe", "")))
     if prices.empty or "symbol" not in prices.columns:
         return {
@@ -2313,8 +2337,10 @@ def _workbench_trade_distribution(net_returns: list[float]) -> list[dict[str, An
     return rows
 
 
-def _build_local_workbench_trades(manifest: dict[str, Any], *, price_file: str | Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    prices = _load_workbench_price_panel(manifest, price_file=price_file)
+def _build_local_workbench_trades(
+    manifest: dict[str, Any], *, price_file: str | Path, _panel: pd.DataFrame | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    prices = _load_workbench_price_panel(manifest, price_file=price_file) if _panel is None else _panel
     if prices.empty or not {"symbol", "date", "close"}.issubset(prices.columns):
         return [], {"symbols": 0, "rows": 0, "price_file": str(price_file)}
     prices = prices.copy()
@@ -2349,7 +2375,7 @@ def _build_local_workbench_trades(manifest: dict[str, Any], *, price_file: str |
             if exit_index <= entry_index:
                 continue
             entry_price = float(symbol_prices.loc[entry_index, "close"])
-            exit_price = float(symbol_prices.loc[exit_index, "close"])
+            exit_price = _fill_workbench_exit(symbol_prices, entry_index, exit_index, exit_reason, manifest)
             if entry_price <= 0:
                 continue
             gross_return = round((exit_price / entry_price) - 1, 6)
@@ -2387,18 +2413,21 @@ def _build_local_workbench_trades(manifest: dict[str, Any], *, price_file: str |
     return trades, summary
 
 
-def _load_workbench_price_panel(manifest: dict[str, Any], *, price_file: str | Path = PRICE_FILE) -> pd.DataFrame:
+def _load_workbench_price_panel(
+    manifest: dict[str, Any], *, price_file: str | Path = PRICE_FILE, root: Path = Path(".")
+) -> pd.DataFrame:
     universe = str(manifest.get("universe", "")).lower()
-    explicit_file = Path(price_file)
-    if explicit_file != PRICE_FILE:
-        return _normalize_price_columns(load_csv(explicit_file))
-    if "large-cap / etf" in universe and LARGECAP_PRICE_FILE.exists():
-        return _normalize_price_columns(load_csv(LARGECAP_PRICE_FILE))
-    if "expanded local research" in universe and LARGECAP_PRICE_FILE.exists():
-        small = _normalize_price_columns(load_csv(PRICE_FILE))
-        large = _normalize_price_columns(load_csv(LARGECAP_PRICE_FILE))
-        return pd.concat([small, large], ignore_index=True)
-    return _normalize_price_columns(load_csv(PRICE_FILE))
+    price_file = Path(price_file)
+    local_file = root / price_file
+    large_file = root / LARGECAP_PRICE_FILE
+    if price_file == PRICE_FILE and large_file.is_file():
+        if "large-cap / etf" in universe:
+            return _normalize_price_columns(load_csv(large_file))
+        if "expanded local research" in universe:
+            small = _normalize_price_columns(load_csv(local_file))
+            large = _normalize_price_columns(load_csv(large_file))
+            return pd.concat([small, large], ignore_index=True).drop_duplicates(["symbol", "date"])
+    return _normalize_price_columns(load_csv(local_file))
 
 
 def _normalize_price_columns(prices: pd.DataFrame) -> pd.DataFrame:
@@ -2493,8 +2522,8 @@ def _apply_custom_symbol_filter(prices: pd.DataFrame, manifest: dict[str, Any]) 
 
 def _select_workbench_entry_indices(symbol_prices: pd.DataFrame, template: str, holding: int, *, step: int, custom_rules: dict[str, Any] | None = None) -> list[int]:
     max_entry = max(0, len(symbol_prices) - holding - 1)
-    if max_entry <= 1:
-        return [1] if max_entry == 1 else []
+    if max_entry < 1:
+        return []
     base_indices = list(range(1, max_entry + 1, step))
     close = symbol_prices["close"].astype(float)
     volume = symbol_prices["volume"].astype(float) if "volume" in symbol_prices.columns else pd.Series(1.0, index=symbol_prices.index)
@@ -2511,38 +2540,39 @@ def _select_workbench_entry_indices(symbol_prices: pd.DataFrame, template: str, 
         normalized = _normalize_workbench_custom_rules(custom_rules)
         signal = _custom_workbench_signal_series(symbol_prices, normalized["signal"])
         signal = _apply_custom_market_filter(symbol_prices, signal, normalized["market_filter"])
-        return _ranked_entry_indices(signal, max_entry, base_indices, largest=normalized["selection"] == "top", limit=int(normalized["entries_per_symbol"]))
+        ranked = _ranked_entry_indices(signal, max_entry, largest=normalized["selection"] == "top", limit=100)
+        return ranked[:int(normalized["entries_per_symbol"])]
     if template == "Momentum":
-        return _ranked_entry_indices(twenty_one_day_return, max_entry, base_indices, largest=True, limit=90)
+        return _ranked_entry_indices(twenty_one_day_return, max_entry, largest=True, limit=90)
     if template in {"Mean Reversion", "GapRev RTH Reversion"}:
-        return _ranked_entry_indices(two_day_return, max_entry, base_indices, largest=False, limit=70)
+        return _ranked_entry_indices(two_day_return, max_entry, largest=False, limit=70)
     if template == "Catalyst":
         event_pressure = one_day_return.abs() * volume_ratio.fillna(1.0)
-        return _ranked_entry_indices(event_pressure, max_entry, base_indices, largest=True, limit=55)
+        return _ranked_entry_indices(event_pressure, max_entry, largest=True, limit=55)
     if template == "PEAD":
         earnings_proxy = one_day_return.where(one_day_return > 0) * volume_ratio.fillna(1.0)
-        return _ranked_entry_indices(earnings_proxy, max_entry, base_indices, largest=True, limit=45)
+        return _ranked_entry_indices(earnings_proxy, max_entry, largest=True, limit=45)
     if template == "Form 4 Cluster Buying":
         accumulation_proxy = five_day_return.where(five_day_return > 0) / volatility.replace(0, pd.NA)
-        return _ranked_entry_indices(accumulation_proxy, max_entry, base_indices, largest=True, limit=35)
+        return _ranked_entry_indices(accumulation_proxy, max_entry, largest=True, limit=35)
     if template == "LowVol Tradability":
-        return _ranked_entry_indices(volatility, max_entry, base_indices, largest=False, limit=60)
+        return _ranked_entry_indices(volatility, max_entry, largest=False, limit=60)
     if template == "Dollar-Bar Microstructure":
         micro_reversion_proxy = dollar_volume.pct_change().where(one_day_return < 0)
-        return _ranked_entry_indices(micro_reversion_proxy, max_entry, base_indices, largest=True, limit=65)
+        return _ranked_entry_indices(micro_reversion_proxy, max_entry, largest=True, limit=65)
     if template == "Regime Filter":
         regime_proxy = ten_day_return.where(volatility <= volatility.rolling(60, min_periods=10).median())
-        return _ranked_entry_indices(regime_proxy, max_entry, base_indices, largest=True, limit=50)
+        return _ranked_entry_indices(regime_proxy, max_entry, largest=True, limit=50)
     if template == "PDUFA Run-Up":
         biotech_symbols = {"CABA", "CRMD", "IOVA"}
         if str(symbol_prices["symbol"].iloc[0]).upper() not in biotech_symbols:
             return []
-        return _ranked_entry_indices(twenty_one_day_return.where(twenty_one_day_return > 0), max_entry, base_indices, largest=True, limit=40)
+        return _ranked_entry_indices(twenty_one_day_return.where(twenty_one_day_return > 0), max_entry, largest=True, limit=40)
     if template == "13D Activist Follow-On":
         activist_proxy = twenty_one_day_return.where(volume_ratio > 1.15)
-        return _ranked_entry_indices(activist_proxy, max_entry, base_indices, largest=True, limit=30)
+        return _ranked_entry_indices(activist_proxy, max_entry, largest=True, limit=30)
     if template == "9:30 AM ORB":
-        return _ranked_entry_indices((one_day_return.abs() * volume_ratio.fillna(1.0)), max_entry, base_indices, largest=True, limit=55)
+        return _ranked_entry_indices((one_day_return.abs() * volume_ratio.fillna(1.0)), max_entry, largest=True, limit=55)
     return base_indices
 
 
@@ -2582,6 +2612,18 @@ def _apply_custom_market_filter(symbol_prices: pd.DataFrame, signal: pd.Series, 
     return signal.where(mask)
 
 
+def _fill_workbench_exit(prices: pd.DataFrame, entry: int, exit_index: int, reason: str, manifest: dict[str, Any]) -> float:
+    """Daily OHLC proxy. Honour opening gaps and the conservative stop-first rule."""
+    if reason not in {"stop_loss", "take_profit"}:
+        return float(prices.loc[exit_index, "close"])
+    rules = _normalize_workbench_custom_rules(manifest.get("custom_rules", {}))
+    initial = float(prices.loc[entry, "close"])
+    opening = float(prices.loc[exit_index, "open"]) if "open" in prices else initial
+    if reason == "stop_loss":
+        return min(initial * (1 - rules["stop_loss_pct"] / 100), opening)
+    return max(initial * (1 + rules["take_profit_pct"] / 100), opening)
+
+
 def _resolve_workbench_exit(symbol_prices: pd.DataFrame, entry_index: int, holding: int, manifest: dict[str, Any]) -> tuple[int, str]:
     default_exit = min(entry_index + holding, len(symbol_prices) - 1)
     if str(manifest.get("template")) != "Custom Rule Builder":
@@ -2597,6 +2639,9 @@ def _resolve_workbench_exit(symbol_prices: pd.DataFrame, entry_index: int, holdi
     for index in range(entry_index + 1, default_exit + 1):
         low = float(symbol_prices.loc[index, "low"]) if "low" in symbol_prices.columns else float(symbol_prices.loc[index, "close"])
         high = float(symbol_prices.loc[index, "high"]) if "high" in symbol_prices.columns else float(symbol_prices.loc[index, "close"])
+        opening = float(symbol_prices.loc[index, "open"]) if "open" in symbol_prices else entry_price
+        if opening >= take_price:
+            return index, "take_profit"
         if low <= stop_price:
             return index, "stop_loss"
         if high >= take_price:
@@ -2604,12 +2649,23 @@ def _resolve_workbench_exit(symbol_prices: pd.DataFrame, entry_index: int, holdi
     return default_exit, "holding_period"
 
 
-def _ranked_entry_indices(series: pd.Series, max_entry: int, fallback: list[int], *, largest: bool, limit: int) -> list[int]:
-    candidates = series.iloc[: max_entry + 1].replace([float("inf"), float("-inf")], pd.NA).dropna()
-    if candidates.empty:
-        return fallback
-    ranked = candidates.nlargest(limit).index.tolist() if largest else candidates.nsmallest(limit).index.tolist()
-    return sorted({max(1, min(int(candidate), max_entry)) for candidate in ranked})
+def _ranked_entry_indices(series: pd.Series, max_entry: int, *, largest: bool, limit: int) -> list[int]:
+    """Rank the previous close in a trailing window and enter one close later.
+
+    The old full-history top-N ranking changed old trades whenever prices
+    were appended. Here limit denotes the target number per 1,000 candidate
+    observations. No signal is inferred when a filter rejects a candidate.
+    """
+    prior = pd.to_numeric(series, errors="coerce").replace([float("inf"), float("-inf")], float("nan")).shift(1)
+    if max_entry < 1:
+        return []
+    percentile = max(0.001, min(0.5, limit / 1_000.0))
+    window = prior.shift(1).rolling(252, min_periods=1)
+    threshold = window.quantile(1.0 - percentile if largest else percentile)
+    eligible = prior.ge(threshold) if largest else prior.le(threshold)
+    # Strictly historical warm-up. Once the first observation is available,
+    # it can only serve as a reference for a subsequent close.
+    return prior.index[eligible & prior.notna() & (prior.index <= max_entry)].tolist()
 
 
 def _workbench_template_rule_profile(template: str, custom_rules: dict[str, Any] | None = None) -> str:
@@ -3058,7 +3114,13 @@ def build_strategy_factory_components(*, max_variants: int = 120, root: Path = P
         if row.get("factory_search_allowed")
     }
     components: list[dict[str, Any]] = []
+    trade_cache = {}
     for universe in universes:
+        if "large-cap / etf" in universe.lower() and not (root / LARGECAP_PRICE_FILE).is_file():
+            continue
+        panel = _load_workbench_price_panel({"universe": universe}, root=root)
+        if panel.empty:
+            continue
         for holding_period in holding_periods:
             for cost_bps in cost_bps_values:
                 for template in WORKBENCH_TEMPLATES:
@@ -3077,7 +3139,9 @@ def build_strategy_factory_components(*, max_variants: int = 120, root: Path = P
                         strategy_mode="Auto",
                     )
                     validation = validate_workbench_manifest(manifest)
-                    preview = build_controlled_backtest_preview(manifest, validation)
+                    preview = build_controlled_backtest_preview(
+                        manifest, validation, price_file=root / PRICE_FILE, _panel=panel, _trade_cache=trade_cache,
+                    )
                     component = _factory_component_from_preview(manifest, preview)
                     if component is not None:
                         components.append(component)
@@ -3095,7 +3159,7 @@ def _factory_component_from_preview(manifest: dict[str, Any], preview: dict[str,
     warning_ids = [str(row.get("warning_id", row.get("message", "UNKNOWN_WARNING"))) for row in warnings if isinstance(row, dict)]
     inline_returns = [
         {
-            "period": str(row.get("entry_date", row.get("exit_date", f"step-{index:05d}"))),
+            "period": str(row.get("exit_date") or f"step-{index:05d}"),
             "net_return": float(row.get("net_return", 0.0) or 0.0),
         }
         for index, row in enumerate(trades, start=1)
@@ -3121,6 +3185,7 @@ def _factory_component_from_preview(manifest: dict[str, Any], preview: dict[str,
         "factory_manifest": manifest,
         "factory_preview": preview,
         "source": "factory_generated",
+        "return_kind": "trade_sum",
     }
 
 
