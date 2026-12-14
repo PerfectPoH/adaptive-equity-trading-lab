@@ -11,7 +11,7 @@ from src.experiments.dollarbar_transform_preregistration_validator import (
 )
 
 
-def test_dollarbar_transform_preregistration_passes_real_spec() -> None:
+def test_dollarbar_transform_preregistration_passes_real_spec(archive_workspace) -> None:
     report = create_dollarbar_transform_preregistration()
 
     assert report["status"] == "pass"
@@ -66,7 +66,7 @@ def test_preregistration_fails_if_manifest_records_execution(tmp_path: Path) -> 
 
 
 def _copy_spec(tmp_path: Path) -> Path:
-    create_dollarbar_transform_preregistration()
+    # Work from the frozen spec. The rebuild has its own isolated test.
     target = tmp_path / "spec"
     target.mkdir()
     for item in SPEC_DIR.iterdir():

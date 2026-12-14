@@ -15,8 +15,18 @@ from src.experiments.transition_five_point_batch_validator import (
 SPEC_DIR = Path("experiments/provider_aware_research/transition_five_point_batch_20260524")
 
 
-def test_transition_five_point_batch_gate_passes_real_spec() -> None:
-    report = validate_transition_five_point_batch_gate(SPEC_DIR)
+def test_transition_gate_rejects_missing_or_empty_snapshots(tmp_path: Path) -> None:
+    for files in ([], [tmp_path / "missing.csv"]):
+        report = validate_transition_five_point_batch_gate(SPEC_DIR, input_paths={"snapshot_files": files})
+        assert report["status"] == "fail"
+        assert any(c["name"].startswith("snapshot_files") and c["status"] == "fail" for c in report["checks"])
+
+
+def test_transition_five_point_batch_gate_passes_real_spec(tmp_path: Path) -> None:
+    # Provider snapshots are deliberately excluded from version control.
+    snapshot = tmp_path / "prices.csv"
+    _synthetic_largecap_prices().to_csv(snapshot, index=False)
+    report = validate_transition_five_point_batch_gate(SPEC_DIR, input_paths={"snapshot_files": [snapshot]})
 
     assert report["status"] == "pass"
     assert report["gate_decision"] == "TRANSITION_FIVE_POINT_BATCH_GATE_PASS"
