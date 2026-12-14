@@ -287,9 +287,12 @@ def validate_regime_predictiveness(
     if forward_horizon < 1:
         raise ValueError("forward_horizon must be at least 1")
 
+    if not classified.index.is_monotonic_increasing or not classified.index.is_unique:
+        raise ValueError("Classification dates must be ordered and unique")
     log_return = classified["log_return"].astype(float)
-    forward_return = log_return.shift(-1).rolling(forward_horizon, min_periods=forward_horizon).sum().shift(-(forward_horizon - 1))
-    forward_vol = log_return.shift(-1).rolling(forward_horizon, min_periods=forward_horizon).std().shift(-(forward_horizon - 1))
+    future = log_return.rolling(forward_horizon, min_periods=forward_horizon)
+    forward_return = future.sum().shift(-forward_horizon)
+    forward_vol = future.std().shift(-forward_horizon) if forward_horizon > 1 else forward_return.abs()
     frame = pd.DataFrame(
         {
             "regime": classified["regime"],
@@ -302,8 +305,13 @@ def validate_regime_predictiveness(
     if n < 50:
         raise ValueError("not enough finite observations for an OOS test")
     split_idx = int(n * train_fraction)
-    train = frame.iloc[:split_idx]
+    # An observation at t uses labels through t + horizon. Purge training
+    # labels whose window reaches the first held-out return.
     test = frame.iloc[split_idx:]
+    boundary = classified.index.get_loc(test.index[0])
+    train = frame.loc[classified.index.get_indexer(frame.index) + forward_horizon < boundary]
+    if len(train) < 2:
+        raise ValueError("Not enough training observations after the horizon purge")
     train_stats = _group_stats(train, "forward_return", "forward_vol")
     test_stats = _group_stats(test, "forward_return", "forward_vol")
     f_ret_train, p_ret_train = _one_way_anova(train, "regime", "forward_return")
@@ -313,7 +321,7 @@ def validate_regime_predictiveness(
     rank_corr_ret = _rank_correlation(train_stats["mean_forward_return"], test_stats["mean_forward_return"])
     rank_corr_vol = _rank_correlation(train_stats["mean_forward_vol"], test_stats["mean_forward_vol"])
     return RegimePredictivenessResult(
-        train_split_idx=split_idx,
+        train_split_idx=len(train),
         test_split_idx=n - split_idx,
         forward_horizon=forward_horizon,
         train_per_regime=train_stats,
